@@ -297,11 +297,13 @@ def review(action: str, parameter=None, *, timeout: float = GUARD_TIMEOUT,
             prompt_dump.capture_payload("Akira Safety Guard", GUARD_SYSTEM, user, {"action": action, "parameter": parameter, "tier": GUARD.model})
         except Exception:
             pass
+        import egress
         payload = None
         try:
             payload, _info = servant_clients.call_json(
                 GUARD, system=GUARD_SYSTEM, user=user,
-                max_tokens=GUARD_MAX_TOKENS, timeout=timeout, label=label)
+                max_tokens=GUARD_MAX_TOKENS, timeout=timeout, label=label,
+                egress_label=egress.ROUTING)
         except ServantUnavailable as e:
             # Fallback to free model pool rotation if local engine is unavailable
             try:
@@ -311,7 +313,7 @@ def review(action: str, parameter=None, *, timeout: float = GUARD_TIMEOUT,
                     payload, _info = pool.call_json(
                         system=GUARD_SYSTEM, user=user,
                         max_tokens=GUARD_MAX_TOKENS, timeout=min(timeout, 10.0),
-                        label=label)
+                        label=label, egress_label=egress.ROUTING)
             except Exception:
                 pass
 
@@ -327,7 +329,7 @@ def review(action: str, parameter=None, *, timeout: float = GUARD_TIMEOUT,
                     payload, _info = pool.call_json(
                         system=GUARD_SYSTEM, user=user,
                         max_tokens=GUARD_MAX_TOKENS, timeout=min(timeout, 10.0),
-                        label=f"{label}:retry")
+                        label=f"{label}:retry", egress_label=egress.ROUTING)
             except Exception:
                 pass
             if payload is None:

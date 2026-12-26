@@ -28,8 +28,11 @@ def _append_to_core(text: str):
     if text.strip() == "NONE":
         return
     try:
-        with open(CORE_PROFILE, "a", encoding="utf-8") as f:
-            f.write(f"\n{text.strip()}\n")
+        import memory_store
+        for line in text.splitlines():
+            line = line.strip().lstrip("-* ").strip()
+            if line:
+                memory_store.remember(line, "profile")
     except Exception as e:
         print(f"[memory_compaction] Failed to write to core profile: {e}")
 
@@ -60,14 +63,20 @@ def run_compaction():
                 with open(file_path, "r", encoding="utf-8") as f:
                     content = f.read()
                 
-                # Ask servant model to extract big events
+                # Logs are private: only ever summarized by a LOCAL model.
+                if not servant_clients.SERVANT_MECH.is_local:
+                    print("[memory_compaction] SERVANT_MECH is not local - skipping compaction")
+                    return
+                import egress
                 payload = servant_clients.call_openai_compatible(
                     servant_clients.SERVANT_MECH,
                     system=COMPACTION_SYSTEM,
                     user=content,
                     max_tokens=300,
                     timeout=30.0,
-                    label="compaction"
+                    label="compaction",
+                    egress_label=egress.PRIVATE_CONTENT,
+                    item_name="session log"
                 ).strip()
                 
                 _append_to_core(payload)

@@ -28,8 +28,27 @@ def _today_log_path() -> str:
     today = datetime.datetime.now().strftime("%Y-%m-%d")
     return os.path.join(LOGS_DIR, f"{today}.md")
 
-def log_turn(user_text: str, assistant_response: str, actions: list | None = None) -> None:
-    """Silently logs a full conversational turn to today's rolling log."""
+PRIVATE_LOG_STUB = "[private memory turn]"
+_MEMORY_ACTIONS = frozenset({"remember", "recall", "forget"})
+
+
+def _is_private_turn(actions: list | None) -> bool:
+    for a in actions or []:
+        name = a.get("action") if isinstance(a, dict) else a
+        if name in _MEMORY_ACTIONS:
+            return True
+    return False
+
+
+def log_turn(user_text: str, assistant_response: str, actions: list | None = None,
+             private: bool = False) -> None:
+    """Silently logs a full conversational turn to today's rolling log.
+
+    A private turn (private=True, or any remember/recall/forget action) writes
+    only a fixed stub - to the local log AND the secure-vault copy - so note text
+    never lands in the daily logs."""
+    if private or _is_private_turn(actions):
+        user_text, assistant_response, actions = PRIVATE_LOG_STUB, "", None
     if not (user_text or "").strip() and not (assistant_response or "").strip():
         return
     try:
@@ -64,8 +83,10 @@ def log_turn(user_text: str, assistant_response: str, actions: list | None = Non
     except Exception as e:
         print(f"[memory_control] failed to log turn: {e}")
 
-def log_action(text: str) -> None:
-    """Silently logs an action to today's rolling log."""
+def log_action(text: str, private: bool = False) -> None:
+    """Silently logs an action to today's rolling log (stub only when private)."""
+    if private:
+        text = PRIVATE_LOG_STUB
     try:
         path = _today_log_path()
         timestamp = datetime.datetime.now().strftime("%H:%M:%S")
@@ -103,9 +124,8 @@ def save_memory(parameter) -> dict:
         
         _ensure_dirs()
         if mem_type == "core":
-            core_path = os.path.join(MEMORY_DIR, "core_profile.md")
-            with open(core_path, "a", encoding="utf-8") as f:
-                f.write(f"\n- {content}\n")
+            import memory_store
+            memory_store.remember(content, "profile")
             try:
                 secure_core = os.path.join(SECURE_VAULT_MEMORY_DIR, "core_profile.md")
                 with open(secure_core, "a", encoding="utf-8") as sf:
@@ -169,6 +189,12 @@ def wipe_all_memory() -> dict:
         if os.path.exists(core):
             with open(core, "w", encoding="utf-8") as f:
                 f.write("# Akira Core Profile\n*Memory wiped.*\n")
+
+        try:
+            import memory_store
+            memory_store.clear_all()
+        except Exception:
+            pass
 
         # Also wipe procedural memory store
         try:

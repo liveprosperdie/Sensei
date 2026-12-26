@@ -575,6 +575,10 @@ class ModelPoolManager:
         session_id: str | None = None,
         on_attempt: Callable[[ModelEndpoint], None] | None = None,
         temperature: float | None = None,
+        egress_label: str | None = None,
+        feature: str = "",
+        item_name: str = "this content",
+        max_chars: int = 4000,
     ) -> ModelCallResult:
         """Call the optimal model from the pool with automatic failover on 429 / transport errors.
         
@@ -645,6 +649,26 @@ class ModelPoolManager:
 
             url = endpoint.get_url()
             headers = endpoint.get_headers()
+
+            import egress
+            user_text = egress.extract_user_text(messages)
+            decision = egress.check(
+                url=url,
+                label=egress_label,
+                payload=payload,
+                feature=feature or "model_pool.call_model",
+                item_name=item_name,
+                provider=endpoint.provider,
+                max_chars=max_chars,
+                text_to_truncate=user_text,
+            )
+            if decision.locality == "CLOUD" and decision.label != egress.ROUTING:
+                truncated_msgs = egress.truncate_messages(messages, decision.max_chars)
+                rebuilt = []
+                if system:
+                    rebuilt.append({"role": "system", "content": system})
+                rebuilt.extend(truncated_msgs)
+                payload["messages"] = rebuilt
 
             start_t = time.monotonic()
             try:
@@ -724,6 +748,10 @@ class ModelPoolManager:
         max_tokens: int = 400,
         session_id: str | None = None,
         label: str = "",
+        egress_label: str | None = None,
+        feature: str = "",
+        item_name: str = "this content",
+        max_chars: int = 4000,
     ) -> tuple[dict, dict]:
         """Drop-in JSON completion interface compatible with servant_clients.call_json."""
         messages = [{"role": "user", "content": user}]
@@ -734,6 +762,10 @@ class ModelPoolManager:
             timeout=timeout,
             max_tokens=max_tokens,
             session_id=session_id,
+            egress_label=egress_label,
+            feature=feature or label or "model_pool.call_json",
+            item_name=item_name,
+            max_chars=max_chars,
         )
         if result.parsed is not None:
             return result.parsed, {"status": "repaired", "provider": result.provider, "model": result.model}

@@ -130,7 +130,11 @@ def call_route(
     parameters: str | None = None,
     max_tokens: int = 1600,
     temperature: float = 0.0,
-    output_config: dict | None = None
+    output_config: dict | None = None,
+    egress_label: str | None = "ROUTING",
+    feature: str = "gateway_client.call_route",
+    item_name: str = "this request",
+    max_chars: int = 4000,
 ) -> GatewayReply | None:
     """Route LLM call through POST /v1/route for Standard and Pro tiers.
 
@@ -153,9 +157,25 @@ def call_route(
         "output_config": output_config
     }
 
+    import egress
+    url = f"{GATEWAY_URL}/v1/route"
+    user_text = egress.extract_user_text(messages)
+    decision = egress.check(
+        url=url,
+        label=egress_label,
+        payload=payload,
+        feature=feature,
+        item_name=item_name,
+        max_chars=max_chars,
+        is_gateway=True,
+        text_to_truncate=user_text,
+    )
+    if decision.label != egress.ROUTING:
+        payload["messages"] = egress.truncate_messages(messages, decision.max_chars)
+
     try:
         resp = requests.post(
-            f"{GATEWAY_URL}/v1/route",
+            url,
             headers=headers,
             json=payload,
             timeout=35.0

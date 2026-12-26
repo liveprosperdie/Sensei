@@ -56,10 +56,52 @@ CONTENT_SYSTEM_PROMPT = (
 
 
 def generate(brief: str, format_instructions: str = "",
-             length: str = "short") -> dict:
-    """Content generator powered by Groq (model from GROQ_MODEL in .env).
-    Gemini free API has been decommissioned.
+             length: str = "short",
+             *,
+             egress_label: str | None = None,
+             feature: str = "gemini_content.generate",
+             item_name: str = "this content",
+             max_chars: int = 4000,
+             try_local_first: bool = True) -> dict:
+    """Content generator with local-first SERVANT_GEN and consented cloud fallback.
     Returns {"success": True, "text": ...} or {"success": False, "message": ...}."""
+    import re
+    import egress
+    import servant_clients
+
+    words = _LENGTH_WORDS.get(length, _LENGTH_WORDS["short"])
+    effective_label = egress_label if egress_label is not None else egress.PRIVATE_CONTENT
+
+    if try_local_first and servant_clients.SERVANT_GEN.is_local and servant_clients.SERVANT_GEN.available:
+        try:
+            local_prompt = (f"Write the following content in roughly {words} words or fewer. "
+                            f"{format_instructions}\n\n{brief}")
+            local_text = servant_clients.call_openai_compatible(
+                servant_clients.SERVANT_GEN,
+                system=CONTENT_SYSTEM_PROMPT,
+                user=local_prompt,
+                max_tokens=min(words * 2, 1800),
+                json_mode=False,
+                timeout=30.0,
+                label=feature,
+                egress_label=effective_label,
+                item_name=item_name,
+                max_chars=max_chars,
+            )
+            local_text = re.sub(r"<think>.*?</think>", "", local_text or "", flags=re.DOTALL).strip()
+            if local_text:
+                return {"success": True, "text": local_text}
+        except servant_clients.ServantUnavailable:
+            pass
+        except egress.EgressDenied:
+            return {
+                "success": False,
+                "speak": True,
+                "egress_denied": True,
+                "error": egress.DENIED_SPOKEN_MESSAGE,
+                "message": egress.DENIED_SPOKEN_MESSAGE,
+            }
+
     groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("SPEECH_API_KEY") or "").strip()
     if not groq_key:
         return {
@@ -67,17 +109,47 @@ def generate(brief: str, format_instructions: str = "",
             "message": "GROQ_API_KEY or SPEECH_API_KEY isn't set in .env. Groq is required."
         }
 
+    # Gate cloud egress once before attempting any cloud generation backend.
+    use_claude = os.environ.get("AKIRA_ENABLE_CLAUDE_CONTENT", "").lower() in ("true", "1")
+    cloud_url = (
+        "https://api.anthropic.com/v1/messages"
+        if (use_claude and os.environ.get("AKIRA_DISABLE_CLAUDE", "").lower() not in ("true", "1"))
+        else "https://api.groq.com/openai/v1/chat/completions"
+    )
+    try:
+        decision = egress.check(
+            url=cloud_url,
+            label=effective_label,
+            payload={"brief": brief, "format_instructions": format_instructions},
+            feature=feature,
+            item_name=item_name,
+            max_chars=max_chars,
+            text_to_truncate=brief,
+        )
+    except egress.EgressDenied:
+        return {
+            "success": False,
+            "speak": True,
+            "egress_denied": True,
+            "error": egress.DENIED_SPOKEN_MESSAGE,
+            "message": egress.DENIED_SPOKEN_MESSAGE,
+        }
+
+    safe_brief = (
+        decision.truncated_text
+        if (decision.locality == "CLOUD" and decision.label != egress.ROUTING and decision.truncated_text is not None)
+        else brief
+    )
+
     groq_model = os.environ.get("GROQ_CONTENT_MODEL", os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"))
-    words = _LENGTH_WORDS.get(length, _LENGTH_WORDS["short"])
     prompt = (f"Write the following content in roughly {words} words or fewer. "
-              f"{format_instructions}\n\n{brief}")
+              f"{format_instructions}\n\n{safe_brief}")
 
     # Determine safe max_tokens under Qwen and Groq limits
     is_qwen = "qwen" in groq_model.lower()
     safe_max_tokens = min(words * 2, 450) if is_qwen else min(words * 2, 1800)
 
     # Optional Claude route (strictly disabled by default per user specification)
-    use_claude = os.environ.get("AKIRA_ENABLE_CLAUDE_CONTENT", "").lower() in ("true", "1")
     if use_claude and os.environ.get("AKIRA_DISABLE_CLAUDE", "").lower() not in ("true", "1"):
         try:
             import claude_handler
@@ -94,7 +166,12 @@ def generate(brief: str, format_instructions: str = "",
                     f"aiming for at least 900 words (~2 full pages)."
                 )
                 long_client = anthropic_client.with_options(timeout=120.0, max_retries=1) if hasattr(anthropic_client, "with_options") else anthropic_client
-                resp = long_client.messages.create(
+                import egress
+                resp = egress.anthropic_messages_create(
+                    long_client,
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="gemini_content",
+                    item_name="document draft prompt",
                     model="claude-sonnet-5",
                     max_tokens=2048,
                     system=sonnet_sys,
@@ -106,7 +183,7 @@ def generate(brief: str, format_instructions: str = "",
         except Exception as e:
             print(f"[content_generator] Claude generation skipped/failed ({e!r}), using Groq")
 
-    # Primary: route through Groq with model_pool and fallback
+    # Primary: route through Groq with model_pool and fallback (consent already checked above)
     try:
         import model_pool
         pool = model_pool.get_pool()
@@ -117,14 +194,23 @@ def generate(brief: str, format_instructions: str = "",
                 json_mode=False,
                 timeout=45.0,
                 max_tokens=safe_max_tokens,
+                egress_label=egress.ROUTING,
+                feature=feature,
             )
             text = (result.text or "").strip()
-            import re
             text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
             if text:
                 akira_quota.record(_PURPOSE)
                 print(f"[content_generator] generated {len(text)} chars via {result.provider} ({result.model})")
                 return {"success": True, "text": text}
+    except egress.EgressDenied:
+        return {
+            "success": False,
+            "speak": True,
+            "egress_denied": True,
+            "error": egress.DENIED_SPOKEN_MESSAGE,
+            "message": egress.DENIED_SPOKEN_MESSAGE,
+        }
     except Exception as e:
         print(f"[content_generator] model_pool route failed ({e!r}), attempting direct Groq call")
 
@@ -217,7 +303,12 @@ def generate(brief: str, format_instructions: str = "",
         if anthropic_key and getattr(claude_handler, "client", None) is not None:
             print("[content_generator] All free Groq models exhausted — falling back to Claude as ultimate last option")
             sonnet_sys = CONTENT_SYSTEM_PROMPT + "\nDo not include conversational preambles, meta-commentary, or markdown code fences."
-            resp = claude_handler.client.messages.create(
+            import egress
+            resp = egress.anthropic_messages_create(
+                claude_handler.client,
+                egress_label=egress.PRIVATE_CONTENT,
+                feature="gemini_content",
+                item_name="document draft prompt",
                 model=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5"),
                 max_tokens=2048,
                 system=sonnet_sys,

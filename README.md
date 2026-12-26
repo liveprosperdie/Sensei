@@ -186,3 +186,22 @@ python akira.py
 # Or for keyboard-only mode:
 python text_mode.py
 ```
+
+---
+
+## 6. Privacy: What Leaves Your Device
+
+Akira is local-first, but connects to specific cloud services for speech recognition, routing, and text-to-speech. All outbound model and cloud traffic is strictly gated through `egress.py` (documented in detail in [`docs/EGRESS_DESIGN.md`](file:///d:/Coding/Projects/Sensei/docs/EGRESS_DESIGN.md)).
+
+Here is what leaves your machine:
+- **Voice Audio $\to$ Groq Whisper (`whisper-large-v3`)**:
+  - Voice audio recorded from your microphone is sent to Groq for speech-to-text transcription by default.
+  - **Local Alternative**: To keep all voice audio on your device, set `AKIRA_STT_CLOUD=0` in `.env`. Akira will use local `openai-whisper` (`base.en`) on CPU. If Groq is unavailable, Akira automatically falls back to local Whisper.
+- **Routing Text $\to$ Groq / Gemini**:
+  - Unmatched intent routing prompts (sanitized user commands and generalized context) are sent to Groq or Google Gemini free tier.
+  - File contents, clipboard buffers, and raw tab titles are never sent to the routing brain without explicit consent.
+- **Spoken Text $\to$ Microsoft Edge Cloud TTS (`edge-tts`)**:
+  - Spoken assistant feedback lines are sent to Microsoft Edge's speech synthesis service (`wss://speech.platform.bing.com`) for neural voice synthesis (`en-US-AvaNeural`).
+- **Private Data Consent Choke Point**:
+  - Any private document content, file contents, or clipboard text requires explicit per-request user consent before being transmitted off-device. In non-interactive or denied contexts, requests fail closed with `"I kept that on this device."`
+

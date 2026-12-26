@@ -967,10 +967,17 @@ def _word_generate(app, doc, parameter: str | None) -> dict:
         length.lower().strip(),
         "detailed" if any(w in (brief or "").lower() for w in ("detailed", "comprehensive", "pages", "page", "long", "full", "2-3", "two")) else "short"
     )
+    import egress
     gen = gemini_content.generate(
-        brief, _GEN_FORMAT_INSTRUCTIONS, gen_length
+        brief, _GEN_FORMAT_INSTRUCTIONS, gen_length,
+        egress_label=egress.PRIVATE_CONTENT,
+        feature="office_control.word.generate",
+        item_name=title or "Word document brief",
+        max_chars=4000,
     )
     if not gen.get("success"):
+        if gen.get("egress_denied"):
+            return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
         return _err(gen.get("message", "I couldn't generate that content."))
 
     blocks = [("heading 1", title)] + _parse_generated_blocks(gen["text"])
@@ -1187,8 +1194,17 @@ def _excel_generate(app, wb, parameter: str | None) -> dict:
         "Use real formulas starting with '=' like =C2-D2 for Difference and =SUM(...) for totals. "
         "Do NOT include markdown formatting, code blocks, or explanatory preambles."
     )
-    gen = gemini_content.generate(brief, format_instr, "short")
+    import egress
+    gen = gemini_content.generate(
+        brief, format_instr, "short",
+        egress_label=egress.PRIVATE_CONTENT,
+        feature="office_control.excel.generate",
+        item_name=title or "Excel spreadsheet brief",
+        max_chars=4000,
+    )
     if not gen.get("success"):
+        if gen.get("egress_denied"):
+            return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
         return _err(gen.get("message", "I couldn't generate the spreadsheet data."))
 
     lines = [ln.strip() for ln in (gen.get("text") or "").splitlines() if ln.strip() and not ln.strip().startswith("```")]

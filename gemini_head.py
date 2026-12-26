@@ -493,6 +493,53 @@ def _normalize_payload(obj: dict) -> dict:
     return obj
 
 
+def _safe_pc_state_line() -> str:
+    """Build a privacy-safe [PC STATE] line exclusively via session_context_cache generalization."""
+    try:
+        import session_context_cache
+        ctx = session_context_cache.get_context()
+        raw_win = getattr(ctx, "active_window", "") or getattr(ctx, "foreground_app", "") or ""
+        raw_url = getattr(ctx, "active_url", "") or getattr(ctx, "current_url", "") or ""
+        safe_app = session_context_cache.generalize_window_title(raw_win) if raw_win else ""
+        safe_url = session_context_cache.generalize_url(raw_url) if raw_url else ""
+        parts = [p for p in (safe_app, safe_url) if p and p != "Unknown"]
+        return "[PC STATE] Active: " + (", ".join(parts) if parts else "Desktop")
+    except Exception:
+        return "[PC STATE] Active: Desktop"
+
+
+def _sanitize_messages_pc_state(messages: list[dict]) -> list[dict]:
+    """Replace any [PC STATE] line/block in routing messages using generalized context only."""
+    safe_line = _safe_pc_state_line()
+    sanitized: list[dict] = []
+    for m in messages:
+        role = m.get("role", "user")
+        content = m.get("content", "")
+        if isinstance(content, str) and "[PC STATE]" in content:
+            lines = content.splitlines()
+            out_lines: list[str] = []
+            in_pc_block = False
+            for line in lines:
+                stripped = line.strip()
+                if stripped.startswith("[PC STATE]"):
+                    out_lines.append(safe_line)
+                    in_pc_block = True
+                    continue
+                if in_pc_block:
+                    if not stripped:
+                        in_pc_block = False
+                        out_lines.append(line)
+                    elif stripped.startswith("[") or re.match(r"^(user|user command|task|query)\s*:", stripped, re.I):
+                        in_pc_block = False
+                        out_lines.append(line)
+                    # else drop raw PC state continuation line
+                    continue
+                out_lines.append(line)
+            content = "\n".join(out_lines)
+        sanitized.append({"role": role, "content": content})
+    return sanitized
+
+
 def _route_via_groq(groq_key: str, messages: list[dict], system_blocks: list,
                     schema: dict | None = None,
                     session_id: str | None = None) -> HeadReply | None:
@@ -567,12 +614,23 @@ def _route_via_groq(groq_key: str, messages: list[dict], system_blocks: list,
         "User: \"open word, write a one-paragraph report on renewable energy, then copy the report to the clipboard as well\" -> {\"mode\": \"command\", \"actions\": [{\"action\": \"office_control\", \"parameter\": \"word|generate|Renewable Energy|one-paragraph report on renewable energy\"}, {\"action\": \"generate_to_clipboard\", \"parameter\": \"one-paragraph report on renewable energy\"}], \"tone\": \"focused\"}\n"
         "User: \"close spotify, open chrome, search netflix for stranger things, then pause\" -> {\"mode\": \"command\", \"actions\": [{\"action\": \"close_application\", \"parameter\": \"spotify\"}, {\"action\": \"open_application\", \"parameter\": \"chrome\"}, {\"action\": \"netflix_control\", \"parameter\": \"search|stranger things\"}, {\"action\": \"netflix_control\", \"parameter\": \"pause\"}], \"tone\": \"focused\"}"
     )
+    import feature_flags
+    groq_sys = feature_flags.strip_obsidian_lines(groq_sys)
+    try:
+        import memory_store
+        _mem_hint = memory_store.hint_if_enabled()
+    except Exception:
+        _mem_hint = ""
+    if _mem_hint:
+        groq_sys += ("\n- Memory (local, private): remember (topic|text), recall (query), "
+                     "forget (query; always needs confirmation)\n" + _mem_hint + "\n")
 
+    import egress
     import model_pool
     pool = model_pool.get_pool()
 
     try:
-        route_messages = [{"role": m.get("role", "user"), "content": m.get("content", "")} for m in messages]
+        route_messages = _sanitize_messages_pc_state(messages)
         try:
             import prompt_dump
             prompt_dump.capture_payload("Groq Head Routing (gemini_head._route_via_groq)", groq_sys, route_messages, {"provider": "groq", "json_mode": True})
@@ -584,6 +642,8 @@ def _route_via_groq(groq_key: str, messages: list[dict], system_blocks: list,
             json_mode=True,
             timeout=10.0,
             session_id=session_id,
+            egress_label=egress.ROUTING,
+            feature="gemini_head._route_via_groq",
         )
 
         raw_text = result.text
@@ -630,6 +690,8 @@ def _route_via_groq(groq_key: str, messages: list[dict], system_blocks: list,
                     json_mode=True,
                     timeout=10.0,
                     session_id=session_id,
+                    egress_label=egress.ROUTING,
+                    feature="gemini_head._route_via_groq.retry",
                 )
                 raw_text = result.text
                 import llm_json
@@ -666,12 +728,15 @@ def _route_via_groq(groq_key: str, messages: list[dict], system_blocks: list,
                 f"All free routing models are temporarily rate-limited. "
                 f"Please wait {int(e.retry_after)} seconds."
             )
+    except egress.EgressDenied:
+        raise
     except Exception as e:
         print(f"[gemini_head] Multi-model route failed: {e!r}")
         return None
 
 
 def _route_via_openrouter(openrouter_key: str, messages: list[dict], system_blocks: list, schema: dict | None = None) -> HeadReply | None:
+    import egress
     system_text = ""
     for block in system_blocks:
         if isinstance(block, dict):
@@ -679,8 +744,9 @@ def _route_via_openrouter(openrouter_key: str, messages: list[dict], system_bloc
         elif isinstance(block, str):
             system_text += block + "\n\n"
     
+    safe_messages = _sanitize_messages_pc_state(messages)
     or_messages = [{"role": "system", "content": system_text.strip()}]
-    for m in messages:
+    for m in safe_messages:
         or_messages.append({"role": m.get("role", "user"), "content": m.get("content", "")})
     
     model_name = os.environ.get("OPENROUTER_MODEL", "openrouter/auto")
@@ -690,10 +756,18 @@ def _route_via_openrouter(openrouter_key: str, messages: list[dict], system_bloc
         "response_format": {"type": "json_object"}
     }
     
+    url = "https://openrouter.ai/api/v1/chat/completions"
+    egress.check(
+        url=url,
+        label=egress.ROUTING,
+        payload=payload,
+        feature="gemini_head._route_via_openrouter",
+        provider="OpenRouter",
+    )
     try:
         start_t = time.time()
         resp = requests.post(
-            "https://openrouter.ai/api/v1/chat/completions",
+            url,
             headers={
                 "Authorization": f"Bearer {openrouter_key}",
                 "Content-Type": "application/json"
@@ -1120,7 +1194,7 @@ def _try_fast_pattern_route(messages: list[dict]) -> HeadReply | None:
     # ── 36b. Reminders / Notes (map to calendar_control, obsidian_control, or create_file) ──
     # "write a note in obsidian about X" → obsidian_control
     m_obs = re.search(r'(?:take\s+(?:a\s+)?note|note\s+(?:down|this)|write\s+(?:a\s+)?note|make\s+a\s+note|add\s+(?:a\s+)?note)\s+(?:in|into|to|on)?\s*(?:my\s+)?obsidian(?:\s+vault)?\s*(?:about|that|:|-)?\s*(.*)', text_clean)
-    if m_obs:
+    if m_obs and __import__("feature_flags").obsidian_enabled():
         content = m_obs.group(1).strip()
         return _emit("obsidian_control", f"progress|Daily Note|{content}")
 
@@ -1368,7 +1442,7 @@ def _try_fast_pattern_route(messages: list[dict]) -> HeadReply | None:
         return _emit("vscode_control", f"{cmd}|{arg}")
 
     m = re.search(r'obsidian\s+(open|note|create)\s*(.*)', text_clean)
-    if m:
+    if m and __import__("feature_flags").obsidian_enabled():
         cmd = m.group(1).strip()
         arg = m.group(2).strip()
         return _emit("obsidian_control", f"{cmd}|{arg}")
@@ -1442,15 +1516,22 @@ def route(messages: list[dict], system_blocks: list[dict],
             pass
         return fast_reply
 
+    import egress
     groq_key = (os.environ.get("GROQ_API_KEY") or "").strip()
     if groq_key:
-        groq_reply = _route_via_groq(groq_key, messages, system_blocks, schema, session_id=session_id)
+        try:
+            groq_reply = _route_via_groq(groq_key, messages, system_blocks, schema, session_id=session_id)
+        except egress.EgressDenied:
+            return _refuse(egress.DENIED_SPOKEN_MESSAGE)
         if groq_reply is not None:
             return groq_reply
 
     openrouter_key = (os.environ.get("OPENROUTER_API_KEY") or "").strip()
     if openrouter_key:
-        or_reply = _route_via_openrouter(openrouter_key, messages, system_blocks, schema)
+        try:
+            or_reply = _route_via_openrouter(openrouter_key, messages, system_blocks, schema)
+        except egress.EgressDenied:
+            return _refuse(egress.DENIED_SPOKEN_MESSAGE)
         if or_reply is not None:
             return or_reply
 

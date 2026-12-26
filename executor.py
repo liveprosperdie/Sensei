@@ -181,7 +181,7 @@ def resolve_site_url(name: str) -> str:
         if "/" not in key:
             return TOP_SITES_MAP[base_name]
     host_part = key.split("/")[0]
-    if host_part.startswith("localhost") or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$", host_part):
+    if re.fullmatch(r"localhost(?::\d+)?", host_part) or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?$", host_part):
         return f"http://{clean}"
     if any(host_part.endswith(tld) or f"{tld}:" in host_part for tld in _KNOWN_TLDS) or "." in host_part:
         return f"https://{clean.lstrip('/')}"
@@ -3262,6 +3262,10 @@ def github_control(action: str, parameter: str | None = None) -> dict:
     if action in ("repo notes", "generate notes", "architecture notes",
                   "write notes", "document repo"):
         # Reads the repo and writes linked Obsidian notes about its architecture.
+        import feature_flags
+        if not feature_flags.obsidian_enabled():
+            return {"success": False, "speak": True,
+                    "message": feature_flags.OBSIDIAN_DISABLED_MESSAGE}
         # Minutes of model calls, so it runs in the background — but the TARGET is
         # resolved right here on the main thread, because resolving it needs the
         # browser's current URL and Selenium is not thread-safe. Only the slow,
@@ -3600,6 +3604,7 @@ def gmail_compose(action: str, parameter: str | None = None) -> dict:
             return {"success": False, "speak": True,
                     "message": "AI-generated email drafting is a Pro tier feature. "
                                "You can still draft emails with your own text using 'draft'."}
+        import egress
         import gemini_content
         gen = gemini_content.generate(
             body,
@@ -3607,8 +3612,14 @@ def gmail_compose(action: str, parameter: str | None = None) -> dict:
                 "Write it as a plain-text email body only — no subject line, "
                 "no To/From headers, no markdown, no signature placeholders "
                 "like [Your Name] unless a name was given in the brief."),
-            length="short")
+            length="short",
+            egress_label=egress.PRIVATE_CONTENT,
+            feature="gmail_compose",
+            item_name="email brief",
+            max_chars=4000)
         if not gen.get("success"):
+            if gen.get("egress_denied"):
+                return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
             return gen
         body = gen["text"]
         # Post-processing: strip markdown bold/italics/headers so raw syntax never lands in the Gmail DOM
@@ -3858,7 +3869,8 @@ _READ_ALOUD_MAX_CHARS = 400_000
 
 def _summarize_for_speech(text: str, filename: str) -> str:
     """Generate a crisp 1-2 sentence spoken summary for voice output.
-    Uses gemini_content / groq if available, falling back cleanly to heuristic extraction."""
+    Uses local-first gemini_content; propagates EgressDenied when private egress is refused."""
+    import egress
     t_clean = (text or "").strip()
     if not t_clean:
         return f"{filename} is empty."
@@ -3869,8 +3881,14 @@ def _summarize_for_speech(text: str, filename: str) -> str:
         res = gemini_content.generate(
             f"Summarize the following document content in 1 or 2 concise spoken sentences for a voice assistant. No markdown, no preambles: {t_clean[:4000]}",
             "Output 1 to 2 clear spoken sentences describing what the file is and its main highlights. Plain spoken English.",
-            "short"
+            "short",
+            egress_label=egress.PRIVATE_CONTENT,
+            feature="read_file",
+            item_name=filename or "this file",
+            max_chars=4000,
         )
+        if res.get("egress_denied"):
+            raise egress.EgressDenied(egress.DENIED_SPOKEN_MESSAGE)
         if res.get("success") and res.get("text"):
             s = res["text"].strip().replace("\n", " ")
             s = (s.replace("\u2011", "-")
@@ -3882,10 +3900,12 @@ def _summarize_for_speech(text: str, filename: str) -> str:
                   .replace("\u201d", '"'))
             if len(s) > 15:
                 return s
+    except egress.EgressDenied:
+        raise
     except Exception:
         pass
 
-    # Fast offline fallback: extract clean title / opening line
+    # Fast offline fallback: extract clean title / opening line (only when not denied by policy)
     lines = [ln.strip() for ln in t_clean.splitlines() if ln.strip() and not ln.strip().startswith("#")]
     first_few = " ".join(lines[:2])[:150]
     words = len(t_clean.split())
@@ -3914,11 +3934,15 @@ def read_file(parameter: str | None = None) -> dict:
             return {"success": False, "message": xerr}
         _remember(fpath)
         import chunked_read
+        import egress
         if is_detailed:
             first = chunked_read.begin(name, text)
             return {"success": True, "speak": True, "message": first["message"]}
         chunked_read.prime(name, text)
-        summary = _summarize_for_speech(text, name)
+        try:
+            summary = _summarize_for_speech(text, name)
+        except egress.EgressDenied:
+            return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
         return {"success": True, "speak": True,
                 "message": f"{summary} Would you like me to read it in detail?",
                 "detail": f"File: {name}\n" + text[:2000]}
@@ -3941,11 +3965,15 @@ def read_file(parameter: str | None = None) -> dict:
         return {"success": False, "message": f"Couldn't read the file: {e}"}
     _remember(fpath)
     import chunked_read
+    import egress
     if is_detailed:
         first = chunked_read.begin(name, content)
         return {"success": True, "speak": True, "message": first["message"]}
     chunked_read.prime(name, content)
-    summary = _summarize_for_speech(content, name)
+    try:
+        summary = _summarize_for_speech(content, name)
+    except egress.EgressDenied:
+        return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
     return {"success": True, "speak": True,
             "message": f"{summary} Would you like me to read it in detail?",
             "detail": f"File: {name}\n" + content[:2000]}
@@ -4832,9 +4860,12 @@ def summarize_file(parameter: str | None = None) -> dict:
     if not text:
         return {"success": False, "message": f"{name} is empty — nothing to summarize."}
 
+    import egress
     try:
         import claude_handler  # lazy: no cycle (claude_handler never imports executor)
         summary = claude_handler.summarize_text(text[:24000], name)
+    except egress.EgressDenied:
+        return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
     except Exception as e:
         return {"success": False, "message": f"I read the file but the summary call failed: {e}"}
     return {"success": True, "speak": True, "message": f"Here's the gist of {name}: {summary}"}
@@ -4882,6 +4913,7 @@ def file_to_doc(parameter: str | None = None) -> dict:
     if not text:
         return {"success": False, "message": f"{name} is empty — nothing to put in a doc."}
 
+    import egress
     import gemini_content  # lazy, same as docs_control
     gen = gemini_content.generate(
         f"{instruction}\n\nUse ONLY the following source text extracted from "
@@ -4889,8 +4921,14 @@ def file_to_doc(parameter: str | None = None) -> dict:
         f"{text[:24000]}",
         "Write plain text suitable for a Google Doc. No markdown syntax, "
         "no # headers, no asterisks.",
-        length)
+        length,
+        egress_label=egress.PRIVATE_CONTENT,
+        feature="file_to_doc",
+        item_name=name,
+        max_chars=4000)
     if not gen["success"]:
+        if gen.get("egress_denied"):
+            return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
         return gen
     import google_mcp
     result = google_mcp.call("workspace", "create_google_doc",
@@ -5071,36 +5109,77 @@ def generate_to_clipboard(parameter: str | None = None) -> dict:
         f"{parameter}"
     )
 
-    try:
-        import model_pool
-        pool = model_pool.get_pool()
-        result = pool.call_model(
-            messages=[{"role": "user", "content": prompt}],
-            system=_CONTENT_SYSTEM,
-            json_mode=False,       # prose output, not JSON
-            timeout=15.0,
-            max_tokens=_max_tokens,
-        )
-        text = (result.text or "").strip()
-        text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-        provider_info = f"{result.provider}/{result.model}"
-    except Exception as e:
-        print(f"[generate_to_clipboard] model_pool call failed: {e!r}")
-        # Fallback: try gemini_content.generate() directly (single-provider)
+    import egress
+    import servant_clients
+    text = ""
+    provider_info = ""
+
+    # 1. Try local SERVANT_GEN first
+    if servant_clients.SERVANT_GEN.is_local and servant_clients.SERVANT_GEN.available:
         try:
-            import gemini_content
-            gen = gemini_content.generate(
-                brief=parameter,
-                format_instructions="Write clean, well-structured prose with appropriate paragraphs. Do not output think tags.",
-                length="short",
+            local_raw = servant_clients.call_openai_compatible(
+                servant_clients.SERVANT_GEN,
+                system=_CONTENT_SYSTEM,
+                user=prompt,
+                max_tokens=_max_tokens,
+                json_mode=False,
+                timeout=15.0,
+                label="generate_to_clipboard",
+                egress_label=egress.PRIVATE_CONTENT,
+                item_name="clipboard prompt",
+                max_chars=4000,
             )
-            if not gen.get("success"):
-                return {"success": False, "message": f"I couldn't generate that content: {gen.get('message', 'all providers exhausted')}"}
-            text = gen["text"]
+            text = re.sub(r"<think>.*?</think>", "", local_raw or "", flags=re.DOTALL).strip()
+            provider_info = f"local/{servant_clients.SERVANT_GEN.model}"
+        except servant_clients.ServantUnavailable:
+            text = ""
+        except egress.EgressDenied:
+            return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
+
+    if not text:
+        try:
+            import model_pool
+            pool = model_pool.get_pool()
+            result = pool.call_model(
+                messages=[{"role": "user", "content": prompt}],
+                system=_CONTENT_SYSTEM,
+                json_mode=False,       # prose output, not JSON
+                timeout=15.0,
+                max_tokens=_max_tokens,
+                egress_label=egress.PRIVATE_CONTENT,
+                feature="generate_to_clipboard",
+                item_name="clipboard prompt",
+                max_chars=4000,
+            )
+            text = (result.text or "").strip()
             text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
-            provider_info = "gemini_content (fallback)"
-        except Exception as e2:
-            return {"success": False, "message": f"Content generation failed — all providers exhausted: {e}; fallback: {e2}"}
+            provider_info = f"{result.provider}/{result.model}"
+        except egress.EgressDenied:
+            return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
+        except Exception as e:
+            print(f"[generate_to_clipboard] model_pool call failed: {e!r}")
+            # Fallback: try gemini_content.generate() directly (single-provider, gated)
+            try:
+                import gemini_content
+                gen = gemini_content.generate(
+                    brief=parameter,
+                    format_instructions="Write clean, well-structured prose with appropriate paragraphs. Do not output think tags.",
+                    length="short",
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="generate_to_clipboard",
+                    item_name="clipboard prompt",
+                    max_chars=4000,
+                    try_local_first=False,
+                )
+                if not gen.get("success"):
+                    if gen.get("egress_denied"):
+                        return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
+                    return {"success": False, "message": f"I couldn't generate that content: {gen.get('message', 'all providers exhausted')}"}
+                text = gen["text"]
+                text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL).strip()
+                provider_info = "gemini_content (fallback)"
+            except Exception as e2:
+                return {"success": False, "message": f"Content generation failed — all providers exhausted: {e}; fallback: {e2}"}
 
     # SAFETY: never write empty or suspiciously short content to the clipboard
     # and report success — that violates the "never report false success" rule.
@@ -6624,6 +6703,17 @@ def _handle_click(parameter: str) -> str | dict:
 
 
 # Dispatch table — replaces 150-line if/elif chain
+def _obsidian_dispatch(p):
+    """obsidian_control gate: Obsidian is cut unless AKIRA_ENABLE_OBSIDIAN=1."""
+    import feature_flags
+    if not feature_flags.obsidian_enabled():
+        return {"success": False, "speak": True,
+                "message": feature_flags.OBSIDIAN_DISABLED_MESSAGE}
+    p = p or ""
+    return __import__("obsidian_control").obsidian_control(
+        p.split("|")[0], p.split("|", 1)[1] if "|" in p else None)
+
+
 _ACTION_MAP = {
     "open_application":  open_application,
     "close_application": close_application,
@@ -6659,7 +6749,12 @@ _ACTION_MAP = {
     # Obsidian via the Local REST API plugin (lazy: no network touched until used).
     # REST, not the plugin's MCP server — see obsidian_api's module docstring for
     # why (stdio-only MCP client, no tool-loop, and the safety gates live here).
-    "obsidian_control":  lambda p: __import__("obsidian_control").obsidian_control(p.split("|")[0], p.split("|", 1)[1] if "|" in p else None),
+    "obsidian_control":  lambda p: _obsidian_dispatch(p),
+    # Local private memory (memory_store.py): never leaves the device. Results
+    # carry a content-free "detail" stub for the cloud history.
+    "remember":          lambda p: __import__("memory_store").action_remember(p),
+    "recall":            lambda p: __import__("memory_store").action_recall(p),
+    "forget":            lambda p: __import__("memory_store").action_forget(p),
     # browser-side Gmail drafting — deliberately NOT the Gmail MCP (see gmail_compose docstring)
     "gmail_compose":     lambda p: gmail_compose(p.split("|")[0], p.split("|", 1)[1] if "|" in p else None),
     "create_file":       create_file,

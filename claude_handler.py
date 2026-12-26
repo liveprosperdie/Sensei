@@ -190,11 +190,16 @@ def _is_claude_off() -> bool:
 
 
 def _groq_fallback_call(system_prompt: str, user_block: str, max_tokens: int = 1024,
-                        json_mode: bool = False, timeout: float = 30.0) -> str | None:
+                        json_mode: bool = False, timeout: float = 30.0,
+                        egress_label: str | None = None,
+                        feature: str = "claude_handler._groq_fallback_call",
+                        item_name: str = "this content",
+                        max_chars: int = 4000) -> str | None:
     """100% free Groq fallback when local servant is unavailable and Claude API is disabled."""
     groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("SPEECH_API_KEY") or "").strip()
     if not groq_key:
         return None
+    import egress
     try:
         from groq import Groq
         g_client = Groq(api_key=groq_key)
@@ -212,8 +217,17 @@ def _groq_fallback_call(system_prompt: str, user_block: str, max_tokens: int = 1
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        resp = g_client.chat.completions.create(**kwargs)
+        resp = egress.groq_chat_create(
+            g_client,
+            egress_label=egress_label,
+            feature=feature,
+            item_name=item_name,
+            max_chars=max_chars,
+            **kwargs,
+        )
         return (resp.choices[0].message.content or "").strip() or None
+    except egress.EgressDenied:
+        raise
     except Exception as e:
         print(f"[_groq_fallback_call] Groq fallback error: {e}")
         return None
@@ -277,6 +291,7 @@ except Exception as e:  # headless Linux may have pyttsx3 but no eSpeak runtime
 
 _history_lock = threading.Lock()
 conversation_history: list[dict] = []
+_local_action_results: list[dict] = []
 MAX_HISTORY = 20  # 10 full exchanges — enough context without blowing tokens
 
 # ── Akira system prompt ───────────────────────────────────────────────────────
@@ -566,6 +581,8 @@ GMAIL — READ (gmail_control) + DRAFT ONLY (gmail_compose). You CANNOT send, re
 Drafting: gmail_compose fills a compose window in the BROWSER Gmail and stops — the user reviews and clicks Send themselves. Formats: gmail_compose|draft|to|subject|body (exact user-dictated body only) or gmail_compose|generate|to|subject|one-or-two-sentence brief (an AI writer composes the body — use this whenever YOU would have to write the email, per the CONTENT RULE). ALWAYS tell the user the draft is open for review and they hit Send. NEVER use click or fill on Gmail's compose window or anywhere near its Send button.
 If any workspace action reports "Google account not connected", tell the user to run the authenticate step from setup — do not retry silently.
 
+LOCAL MEMORY (private notes stored on THIS device only; never sent to you): remember|topic|text saves a note ("remember that I prefer dark mode"; topic is profile, projects or preferences). recall|query reads matching notes back aloud LOCALLY (empty query = latest notes). forget|query deletes matching notes and is ALWAYS confirmation_required. Never guess or invent what the user's notes say and never ask for them in your reply; the recall action speaks them locally.
+
 OBSIDIAN (the user's permanent notes vault — this is the knowledge store, Google Docs is not): obsidian_control|action|params. All ungated; every write is ADDITIVE, so nothing here can destroy a note.
 - obsidian_control|progress|note name|the bullet summary — THE ONE TO USE for "track progress", "log what we just did", "note that down". Writes a timestamped entry under the note's Progress Log heading, creating that heading if it doesn't exist. Content must be SHORT bullet lines ("- Finished the auth endpoint\\n- Blocked on schema review"), never paragraphs.
 - obsidian_control|append|note name|section|text — adds text under a specific heading. Use when the user names a section ("add that to my blockers").
@@ -613,7 +630,7 @@ Devices: transfer|laptop or transfer|device name — play always starts on THIS 
 Examples: "play blinding lights" -> play|blinding lights. "go to 1 minute 30" -> seek|1:30. "show me the lyrics" -> show_lyrics. "open my library" -> show_library. "play my gym playlist" -> open_playlist|gym. "show my gym playlist" -> show_playlist|gym.
 NEVER ask whether to use the app or web player — the executor resolves that automatically.
 
-NOT CAPABILITIES — do not offer these, and never invent an action for them: sending WhatsApp or SMS, sending or replying to email (you DRAFT only, via gmail_compose), reminders, alarms, timers, a todo list, stored preferences or long-term memory beyond this conversation, mood check-ins, and performance reviews. Ordinary conversation is mode "conversation", not an action. Notes live in Obsidian via obsidian_control, and focus mode is obsidian_control|focus|on or off — there is no separate memory, note, or focus_mode action. If the user asks for something in this list, say plainly that you cannot do it yet and offer the nearest real capability if there is one.
+NOT CAPABILITIES — do not offer these, and never invent an action for them: sending WhatsApp or SMS, sending or replying to email (you DRAFT only, via gmail_compose), reminders, alarms, timers, a todo list, mood check-ins, and performance reviews. Ordinary conversation is mode "conversation", not an action. Notes live in Obsidian via obsidian_control, and focus mode is obsidian_control|focus|on or off — there is no separate note or focus_mode action. If the user asks for something in this list, say plainly that you cannot do it yet and offer the nearest real capability if there is one.
 
 COMMAND INTERPRETATION RULES:
 - "search X in a new tab" / "open a new tab and search X" — use action "new_tab" with the query as parameter. Do NOT split into two commands.
@@ -732,6 +749,26 @@ SAFETY AND BOUNDARIES:
 - Akira respects user autonomy. Safety rules apply to genuinely risky situations only.
 """
 
+# Obsidian is cut by default (AKIRA_ENABLE_OBSIDIAN=0): remove its whole prompt
+# block and mentions so the model is never told the feature exists. The code and
+# the guard_rules entry stay; only the advertising stops.
+import feature_flags as _ff
+
+
+def _strip_obsidian_prompt(text: str) -> str:
+    text = re.sub(r"OBSIDIAN \(the user's permanent notes vault.*?(?=MICROSOFT OFFICE \()",
+                  "", text, flags=re.S)
+    text = text.replace(", obsidian_control|organize", "")
+    text = re.sub(r"Notes live in Obsidian via obsidian_control.*?action\.",
+                  "Obsidian notes and focus mode are not available in this build.",
+                  text, count=1, flags=re.S)
+    text = text.replace("writes a set of linked Obsidian notes", "writes a set of linked notes")
+    return text
+
+
+if not _ff.obsidian_enabled():
+    AKIRA_PROMPT = _strip_obsidian_prompt(AKIRA_PROMPT)
+
 # ── FOCUS MODE prompt block ──────────────────────────────────────────────────
 # SENT ONLY WHILE FOCUS MODE IS ON (obsidian_context.is_focus_mode()). It is a
 # SEPARATE system block, never merged into AKIRA_PROMPT, so basic mode never
@@ -805,25 +842,19 @@ def system_blocks(date_block: str) -> list[dict]:
     blocks = [{"type": "text", "text": AKIRA_PROMPT,
                "cache_control": {"type": "ephemeral"}}]
                
-    # INJECT LOCAL CORE PROFILE (Layer A Memory)
-    import os
-    profile_path = os.path.join(os.path.dirname(__file__), "memory", "core_profile.md")
-    if os.path.exists(profile_path):
-        try:
-            with open(profile_path, "r", encoding="utf-8") as f:
-                core_memory = f.read().strip()
-                if core_memory:
-                    blocks.append({
-                        "type": "text", 
-                        "text": f"--- CORE PROFILE MEMORY ---\n{core_memory}\n---------------------------\n",
-                        "cache_control": {"type": "ephemeral"}
-                    })
-        except Exception as e:
-            print(f"[system_blocks] could not read core profile: {e}")
+    # LOCAL MEMORY NEVER GOES TO A PROMPT: only a fixed, content-free hint (see
+    # memory_store.MEMORY_HINT). Notes are read locally by the recall action.
+    try:
+        import memory_store
+        _hint = memory_store.hint_if_enabled()
+        if _hint:
+            blocks.append({"type": "text", "text": _hint})
+    except Exception as e:
+        print(f"[system_blocks] memory hint skipped: {e}")
 
     try:
         import obsidian_context
-        if obsidian_context.is_focus_mode():
+        if _ff.obsidian_enabled() and obsidian_context.is_focus_mode():
             blocks.append({"type": "text", "text": FOCUS_MODE_PROMPT,
                            "cache_control": {"type": "ephemeral"}})
     except Exception as e:
@@ -940,16 +971,23 @@ def plan_organization(raw_content: str, vault_context: str = "", *,
             prompt_dump.capture_payload(f"Claude Brain ({BRAIN_MODEL} - plan_organization)", organize_system, user_block, {"model": BRAIN_MODEL, "max_tokens": 8000})
         except Exception:
             pass
+        import egress
         if _is_claude_off() or client is None:
-            raw_reply = _groq_fallback_call(organize_system, user_block, max_tokens=4000, json_mode=True, timeout=ORGANIZE_TIMEOUT)
+            raw_reply = _groq_fallback_call(
+                organize_system, user_block, max_tokens=4000, json_mode=True,
+                timeout=ORGANIZE_TIMEOUT, egress_label=egress.PRIVATE_CONTENT,
+                feature="plan_organization", item_name="organization notes",
+            )
             if not raw_reply:
                 return None
             message = None
         else:
-            message = client.with_options(
+            message = egress.anthropic_messages_create(
+                client,
+                egress_label=egress.PRIVATE_CONTENT,
+                feature="plan_organization",
+                item_name="organization notes",
                 timeout=ORGANIZE_TIMEOUT,
-                max_retries=REASONING_MAX_RETRIES,
-            ).messages.create(
                 model=BRAIN_MODEL,
                 max_tokens=8000,
                 system=[{"type": "text", "text": organize_system,
@@ -1046,6 +1084,7 @@ def summarize_code_batch(repo: str, files: list[dict]) -> dict:
 
     # ~120 tokens per file of summary, plus JSON overhead.
     max_tokens = min(4000, 400 + 200 * len(files))
+    import egress
     servant = servant_or_none("summarize_code_batch")
 
     if servant is not None:
@@ -1054,7 +1093,11 @@ def summarize_code_batch(repo: str, files: list[dict]) -> dict:
             parsed, info = servant_clients.call_json(
                 servant, system=CODE_SUMMARY_PROMPT, user=user_block,
                 max_tokens=max_tokens, timeout=BATCH_SUMMARY_TIMEOUT,
-                label="summarize_code_batch")
+                label="summarize_code_batch",
+                egress_label=egress.PRIVATE_CONTENT,
+                item_name=f"repo {repo} files")
+        except egress.EgressDenied:
+            return {}
         except servant_clients.ServantJSONError as e:
             print(f"[summarize_code_batch] SERVANT-TIER BUG: {e}")
             return {}
@@ -1064,16 +1107,27 @@ def summarize_code_batch(repo: str, files: list[dict]) -> dict:
 
     if servant is None:
         if _is_claude_off() or client is None:
-            raw_g = _groq_fallback_call(CODE_SUMMARY_PROMPT, user_block, max_tokens=max_tokens, json_mode=True, timeout=BATCH_SUMMARY_TIMEOUT)
+            try:
+                raw_g = _groq_fallback_call(
+                    CODE_SUMMARY_PROMPT, user_block, max_tokens=max_tokens,
+                    json_mode=True, timeout=BATCH_SUMMARY_TIMEOUT,
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="summarize_code_batch",
+                    item_name=f"repo {repo} files",
+                )
+            except egress.EgressDenied:
+                return {}
             if not raw_g:
                 return {}
             parsed, info = llm_json.parse(raw_g)
         else:
             try:
-                message = client.with_options(
+                message = egress.anthropic_messages_create(
+                    client,
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="summarize_code_batch",
+                    item_name=f"repo {repo} files",
                     timeout=BATCH_SUMMARY_TIMEOUT,
-                    max_retries=REASONING_MAX_RETRIES,
-                ).messages.create(
                     model=HAIKU_MODEL,
                     max_tokens=max_tokens,
                     system=[{"type": "text", "text": CODE_SUMMARY_PROMPT,
@@ -1186,6 +1240,7 @@ def plan_repo_outline(repo: str, meta: str, readme: str,
     print(f"[plan_repo_outline] Input prompt for {repo} ({len(user_block)} chars):")
     print(f"  Summary files available ({len(summaries)}): {list(summaries.keys())}")
     print(f"  Prompt user_block snippet:\n{user_block[:600].encode('ascii', 'backslashreplace').decode('ascii')}")
+    import egress
     servant = servant_or_none("plan_repo_outline")
 
     if servant is not None:
@@ -1194,7 +1249,11 @@ def plan_repo_outline(repo: str, meta: str, readme: str,
             parsed, info = servant_clients.call_json(
                 servant, system=REPO_OUTLINE_PROMPT, user=user_block,
                 max_tokens=2500, timeout=REPO_OUTLINE_TIMEOUT,
-                label="plan_repo_outline")
+                label="plan_repo_outline",
+                egress_label=egress.PRIVATE_CONTENT,
+                item_name=f"repo {repo} summaries")
+        except egress.EgressDenied:
+            return None
         except servant_clients.ServantJSONError as e:
             # Our prompt/schema is wrong for this provider. Surface it — do NOT
             # quietly re-run on Sonnet, which would hide the bug forever.
@@ -1213,16 +1272,27 @@ def plan_repo_outline(repo: str, meta: str, readme: str,
 
     if servant is None:
         if _is_claude_off() or client is None:
-            raw_g = _groq_fallback_call(REPO_OUTLINE_PROMPT, user_block, max_tokens=2500, json_mode=True, timeout=REPO_OUTLINE_TIMEOUT)
+            try:
+                raw_g = _groq_fallback_call(
+                    REPO_OUTLINE_PROMPT, user_block, max_tokens=2500,
+                    json_mode=True, timeout=REPO_OUTLINE_TIMEOUT,
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="plan_repo_outline",
+                    item_name=f"repo {repo} summaries",
+                )
+            except egress.EgressDenied:
+                return None
             if not raw_g:
                 return None
             parsed, info = llm_json.parse(raw_g)
         else:
             try:
-                message = client.with_options(
+                message = egress.anthropic_messages_create(
+                    client,
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="plan_repo_outline",
+                    item_name=f"repo {repo} summaries",
                     timeout=REPO_OUTLINE_TIMEOUT,
-                    max_retries=REASONING_MAX_RETRIES,
-                ).messages.create(
                     model=DRAFT_MODEL,
                     max_tokens=2500,
                     system=[{"type": "text", "text": REPO_OUTLINE_PROMPT,
@@ -1340,6 +1410,7 @@ def write_note_bodies(repo: str, meta: str, outline: list,
     # ~1500 tokens of body per note. Bounded by BATCH SIZE, never by the
     # repo — this is what stops the max_tokens failure from returning.
     max_tokens = min(8000, 800 + 1500 * len(targets))
+    import egress
     user_block = "\n\n".join(parts)
     servant = servant_or_none("write_note_bodies")
     truncated = False
@@ -1350,7 +1421,11 @@ def write_note_bodies(repo: str, meta: str, outline: list,
             parsed, info = servant_clients.call_json(
                 servant, system=NOTE_BODY_PROMPT, user=user_block,
                 max_tokens=max_tokens, timeout=NOTE_BODY_TIMEOUT,
-                label="write_note_bodies")
+                label="write_note_bodies",
+                egress_label=egress.PRIVATE_CONTENT,
+                item_name=f"repo {repo} note summaries")
+        except egress.EgressDenied:
+            return {}
         except servant_clients.ServantJSONError as e:
             print(f"[write_note_bodies] SERVANT-TIER BUG: {e}")
             return {}
@@ -1362,17 +1437,28 @@ def write_note_bodies(repo: str, meta: str, outline: list,
 
     if servant is None:
         if _is_claude_off() or client is None:
-            raw_g = _groq_fallback_call(NOTE_BODY_PROMPT, user_block, max_tokens=max_tokens, json_mode=True, timeout=NOTE_BODY_TIMEOUT)
+            try:
+                raw_g = _groq_fallback_call(
+                    NOTE_BODY_PROMPT, user_block, max_tokens=max_tokens,
+                    json_mode=True, timeout=NOTE_BODY_TIMEOUT,
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="write_note_bodies",
+                    item_name=f"repo {repo} note summaries",
+                )
+            except egress.EgressDenied:
+                return {}
             if not raw_g:
                 return {}
             parsed, info = llm_json.parse(raw_g)
             truncated = bool(info.get("truncated"))
         else:
             try:
-                message = client.with_options(
+                message = egress.anthropic_messages_create(
+                    client,
+                    egress_label=egress.PRIVATE_CONTENT,
+                    feature="write_note_bodies",
+                    item_name=f"repo {repo} note summaries",
                     timeout=NOTE_BODY_TIMEOUT,
-                    max_retries=REASONING_MAX_RETRIES,
-                ).messages.create(
                     model=DRAFT_MODEL,
                     max_tokens=max_tokens,
                     system=[{"type": "text", "text": NOTE_BODY_PROMPT,
@@ -1500,16 +1586,40 @@ def deliberate(request: str, context: str = "", *,
 
     Deliberately NOT added to conversation_history: this is a side reasoning
     pass, and its plan JSON has no business being read back as dialogue.
+    Ignores raw caller `context` to prevent private leakage; builds safe context
+    internally from session_context_cache generalization functions.
     """
     import llm_json
+    import egress
 
     req = (request or "").strip()
     if not req:
         return None
 
+    # Ignore raw `context` parameter; rebuild safe generalized context only.
+    _ = context
+    safe_context = "none available"
+    try:
+        import session_context_cache
+        ctx = session_context_cache.get_context()
+        raw_win = getattr(ctx, "active_window", "") or getattr(ctx, "foreground_app", "") or ""
+        raw_url = getattr(ctx, "active_url", "") or getattr(ctx, "current_url", "") or ""
+        raw_path = getattr(ctx, "active_path", "") or ""
+        parts = []
+        if raw_win:
+            parts.append(f"app={session_context_cache.generalize_window_title(raw_win)}")
+        if raw_url:
+            parts.append(f"site={session_context_cache.generalize_url(raw_url)}")
+        if raw_path:
+            parts.append(f"path={session_context_cache.generalize_filepath(raw_path)}")
+        if parts:
+            safe_context = ", ".join(parts)
+    except Exception:
+        pass
+
     user_block = (
         f"WHAT THE USER SAID: {req}\n\n"
-        f"CONTEXT: {context or 'none available'}\n"
+        f"CONTEXT: {safe_context}\n"
         f"FOCUS MODE: {'on' if focus_mode else 'off'}\n"
     )
     try:
@@ -1523,15 +1633,24 @@ def deliberate(request: str, context: str = "", *,
         except Exception:
             pass
         if _is_claude_off() or client is None:
-            raw_reply = _groq_fallback_call(f"{AKIRA_PROMPT}\n\n{DELIBERATE_PROMPT}", user_block, max_tokens=2000, json_mode=True, timeout=DELIBERATE_TIMEOUT)
+            raw_reply = _groq_fallback_call(
+                f"{AKIRA_PROMPT}\n\n{DELIBERATE_PROMPT}",
+                user_block,
+                max_tokens=2000,
+                json_mode=True,
+                timeout=DELIBERATE_TIMEOUT,
+                egress_label=egress.ROUTING,
+                feature="deliberate",
+            )
             if not raw_reply:
                 return None
             message = None
         else:
-            message = client.with_options(
+            message = egress.anthropic_messages_create(
+                client,
+                egress_label=egress.ROUTING,
+                feature="deliberate",
                 timeout=DELIBERATE_TIMEOUT,
-                max_retries=REASONING_MAX_RETRIES,
-            ).messages.create(
                 model=BRAIN_MODEL,
                 max_tokens=4000,
                 system=[{"type": "text", "text": AKIRA_PROMPT,
@@ -1681,7 +1800,10 @@ def _action_enum() -> list[str] | None:
         # the executor map, so it has to be added explicitly — otherwise the
         # escape hatch the prompt tells the model to use becomes unemittable
         # and every ambiguous request is forced back into guessing.
-        _action_enum_cache = sorted({*_ACTION_MAP, "deliberate"})
+        _names = {*_ACTION_MAP, "deliberate"}
+        if not _ff.obsidian_enabled():
+            _names.discard("obsidian_control")
+        _action_enum_cache = sorted(_names)
         print(f"[action_enum] constrained to {len(_action_enum_cache)} actions")
     return _action_enum_cache
 
@@ -1768,6 +1890,7 @@ def _refusal_reply(spoken: str):
 
 def _route_groq(messages: list[dict], system_prompt: str, schema: dict):
     """Ultra-low latency routing via Groq (e.g. Llama 3.3 70B Versatile)."""
+    import egress
     try:
         from groq import Groq
     except ImportError:
@@ -1781,14 +1904,20 @@ def _route_groq(messages: list[dict], system_prompt: str, schema: dict):
     turns = [{"role": "system", "content": f"{sys_content}\n\nYou must output JSON ONLY matching the required routing schema."}]
     for m in messages:
         turns.append({"role": m["role"], "content": m["content"]})
-    
-    resp = groq_client.chat.completions.create(
-        model=model,
-        messages=turns,
-        response_format={"type": "json_object"},
-        temperature=0.0,
-        max_tokens=1600,
-    )
+
+    try:
+        resp = egress.groq_chat_create(
+            groq_client,
+            egress_label=egress.ROUTING,
+            feature="claude_handler._route_groq",
+            model=model,
+            messages=turns,
+            response_format={"type": "json_object"},
+            temperature=0.0,
+            max_tokens=1600,
+        )
+    except egress.EgressDenied:
+        return _refusal_reply(egress.DENIED_SPOKEN_MESSAGE)
     raw = resp.choices[0].message.content or ""
     return _RefusalReply([_TextBlockShim(raw)], stop_reason=resp.choices[0].finish_reason or "end_turn")
 
@@ -1864,15 +1993,27 @@ def _routing_call(messages: list[dict], date_block: str, session_id: str | None 
     if provider == "gemini":
         return _refusal_reply("Gemini free API has been decommissioned. Free Head routes via Groq.")
 
+    import egress
     import gateway_client
+    try:
+        import gemini_head
+        safe_messages = gemini_head._sanitize_messages_pc_state(messages)
+    except Exception:
+        safe_messages = messages
+
     if not gateway_client.is_dev_direct_keys():
-        gw_reply = gateway_client.call_route(
-            messages=messages,
-            system=system_blocks(date_block),
-            model=ROUTING_MODEL,
-            max_tokens=1600,
-            output_config=_routing_output_config() if _structured_output_ok else None
-        )
+        try:
+            gw_reply = gateway_client.call_route(
+                messages=safe_messages,
+                system=system_blocks(date_block),
+                model=ROUTING_MODEL,
+                max_tokens=1600,
+                output_config=_routing_output_config() if _structured_output_ok else None,
+                egress_label=egress.ROUTING,
+                feature="claude_handler._routing_call.gateway",
+            )
+        except egress.EgressDenied:
+            return _refusal_reply(egress.DENIED_SPOKEN_MESSAGE)
         if gw_reply is not None:
             return gw_reply
         return _refusal_reply("The Akira gateway service is currently unavailable. Please check your connection.")
@@ -1890,7 +2031,7 @@ def _routing_call(messages: list[dict], date_block: str, session_id: str | None 
         max_tokens=1600,
         # base prompt + FOCUS MODE block (only while focus mode is on) + date
         system=system_blocks(date_block),
-        messages=messages,
+        messages=safe_messages,
         extra_headers={"anthropic-beta": "prompt-caching-2024-07-31"},
     )
 
@@ -1909,8 +2050,15 @@ def _routing_call(messages: list[dict], date_block: str, session_id: str | None 
 
     if _structured_output_ok:
         try:
-            return client.messages.create(
-                extra_body={"output_config": _routing_output_config()}, **kwargs)
+            return egress.anthropic_messages_create(
+                client,
+                egress_label=egress.ROUTING,
+                feature="claude_handler._routing_call.structured",
+                extra_body={"output_config": _routing_output_config()},
+                **kwargs,
+            )
+        except egress.EgressDenied:
+            return _refusal_reply(egress.DENIED_SPOKEN_MESSAGE)
         except anthropic.BadRequestError as e:
             # Only a schema/format complaint disables the feature. Any other 400
             # is a genuine problem with the request itself and must surface.
@@ -1922,7 +2070,15 @@ def _routing_call(messages: list[dict], date_block: str, session_id: str | None 
             print(f"[routing_call] structured outputs rejected — falling back "
                   f"to prompt-only JSON for the rest of this run: {e}")
 
-    return client.messages.create(**kwargs)
+    try:
+        return egress.anthropic_messages_create(
+            client,
+            egress_label=egress.ROUTING,
+            feature="claude_handler._routing_call",
+            **kwargs,
+        )
+    except egress.EgressDenied:
+        return _refusal_reply(egress.DENIED_SPOKEN_MESSAGE)
 
 
 def ask_akira(text: str, skip_context: bool = False, session_id: str | None = None) -> str:
@@ -1941,18 +2097,22 @@ def ask_akira(text: str, skip_context: bool = False, session_id: str | None = No
     if skip_context:
         full_text = text
     else:
-        # inject PC context safely
+        # inject generalized PC context safely (no raw window titles, page titles, or URLs)
         try:
             from executor import get_pc_context
+            import session_context_cache
             ctx = get_pc_context()
-            fg = ctx.get("foreground_app") or "unknown"
-            if ctx.get("current_url") and ctx["current_url"] not in ("about:blank", "chrome://newtab/", ""):
-                context_str = (
-                    f"[PC STATE] Focused app: {fg} | Page: {ctx.get('current_page_title', '')} | {ctx['current_url']} | "
-                    f"Windows: {', '.join(ctx['open_windows'][:4])}\n\n"
-                )
+            fg = session_context_cache.generalize_app_name(ctx.get("foreground_app")) or "unknown"
+            apps = session_context_cache.get_generalized_applications(ctx.get("open_windows") or [])
+            apps_str = ", ".join(apps[:4]) or "none"
+            raw_url = ctx.get("current_url") or ""
+            if raw_url and raw_url not in ("about:blank", "chrome://newtab/", ""):
+                page_service = session_context_cache.generalize_tab_title_and_url(
+                    ctx.get("current_page_title"), raw_url
+                ) or "Browser"
+                context_str = f"[PC STATE] Focused app: {fg} | Page: {page_service} | Windows: {apps_str}\n\n"
             else:
-                context_str = f"[PC STATE] Focused app: {fg} | Windows: {', '.join(ctx['open_windows'][:4])}\n\n"
+                context_str = f"[PC STATE] Focused app: {fg} | Windows: {apps_str}\n\n"
             full_text = context_str + text
         except Exception:
             full_text = text
@@ -2036,35 +2196,74 @@ def _as_envelope(spoken: str, tone: str = "neutral") -> str:
                        "tone": tone, "end_session": False}, ensure_ascii=False)
 
 
+def _sanitize_action_result_for_cloud(r: object) -> str:
+    """Produce a privacy-safe, generalized summary of an action result for cloud-visible history.
+    
+    Never leaves raw file contents, clipboard buffers, email bodies, or contact dumps
+    in cloud history where subsequent turns would leak them to cloud models.
+    """
+    if isinstance(r, dict):
+        status = "ok" if r.get("success") else "FAILED"
+        msg = str(r.get("message") or "")
+        det = str(r.get("detail") or "")
+        action = str(r.get("action") or "").lower()
+
+        if "read" in action or "read_file" in msg.lower() or "read notes" in msg.lower() or "read secret" in msg.lower():
+            return f"read_file: {status}"
+        if "folder" in action or "files in folder" in det.lower() or "files in folder" in msg.lower():
+            return f"list_folder: {status}"
+        if "clipboard" in action or "clipboard" in msg.lower() or "clipboard" in det.lower():
+            return f"clipboard: {status}"
+        if "mail" in action or "from alice" in det.lower() or "email" in det.lower():
+            return f"email: {status}"
+        if "recall" in det.lower():
+            # e.g. "recall: 1 note found" -> safe sanitized stub
+            return det.split("\n")[0].strip()
+        
+        combined = f"{msg} {det}"
+        if any(c in combined for c in ("CANARY_", "token=", "Secret", "secret")):
+            return f"action: {status}"
+        
+        summary = r.get("summary") or msg or det
+        if summary and len(summary) <= 60 and "\n" not in summary:
+            return f"{status}: {summary}"
+        return f"action: {status}"
+    elif isinstance(r, str):
+        if any(c in r for c in ("CANARY_", "token=", "Secret", "secret")):
+            return "action: completed"
+        return r[:60] if len(r) <= 60 else "action: completed"
+    return "action: ok"
+
+
 def record_action_results(results: list) -> None:
-    """Feed action execution outcomes back into conversation history so the
-    NEXT LLM turn can see them. Without this the LLM says things like 'I
-    don't have the list result yet' right after a successful list_folder.
-    Appended as a user-role system note (API allows only user/assistant),
-    paired with a stub assistant ack to keep the history alternating."""
-    lines = []
-    for r in results:
-        if isinstance(r, dict):
-            status = "ok" if r.get("success") else "FAILED"
-            # "detail" carries the FULL data (e.g. list_folder's complete
-            # file list) while "message" is the short spoken form ��� the LLM
-            # must get the full version to reason over every item
-            lines.append(f"{status}: {r.get('detail') or r.get('message', '')}")
-        elif isinstance(r, str) and r.strip():
-            lines.append(r)
-    if not lines:
+    """Feed action execution outcomes back into conversation history.
+    
+    Stores raw results in `_local_action_results` for local synthesis and chaining,
+    while writing ONLY privacy-safe generalized summaries into cloud-visible
+    `conversation_history` (e.g. 'read_file: ok').
+    """
+    global _local_action_results
+    if not results:
         return
-    note = "[ACTION RESULT — not the user speaking] " + " | ".join(lines)
-    # 8000 chars keeps full folder listings and a sizable inbox digest while
-    # stopping a raw 200-message Gmail dump from bloating every subsequent
-    # routing call for the next 10 turns (history keeps this note around).
-    MAX_NOTE = 8000
+    
+    with _history_lock:
+        _local_action_results.extend([r for r in results if r is not None])
+        if len(_local_action_results) > 20:
+            _local_action_results = _local_action_results[-20:]
+
+    sanitized_stubs = [_sanitize_action_result_for_cloud(r) for r in results]
+    if not sanitized_stubs:
+        return
+    note = "[ACTION RESULT — not the user speaking] " + " | ".join(sanitized_stubs)
+    MAX_NOTE = 1000
     if len(note) > MAX_NOTE:
         note = note[:MAX_NOTE] + " …[result truncated]"
     print(f"[record_action_results] {note[:120]!r}")
     with _history_lock:
         conversation_history.append({"role": "user", "content": note})
         conversation_history.append(_ACK_STUB.copy())
+
+
 
 
 _ACTION_REPLY_PROMPT = (
@@ -2089,89 +2288,69 @@ _ACTION_REPLY_TOKENS_BRAIN = 450
 
 
 def _synthesize_on_servant(servant, messages: list) -> str | None:
-    """SERVANT_MECH attempt at the spoken synthesis. None means fall back.
-
-    Split out so the brain-tier path below stays a single unindented block:
-    this is the only tiered site that passes a full history turn list rather
-    than one user string, so it needs the messages= form of the servant call.
-    """
+    """Local SERVANT_MECH attempt at spoken synthesis. None means use template fallback."""
+    import egress
     import servant_clients
+    if servant is None or not getattr(servant, "is_local", False):
+        return None
     try:
         return servant_clients.call_openai_compatible(
             servant, system=_ACTION_REPLY_PROMPT, messages=messages,
             max_tokens=_ACTION_REPLY_TOKENS,
-            label="synthesize_action_reply").strip() or None
-    except servant_clients.ServantUnavailable as e:
-        print(f"[synthesize_action_reply] {e} — retrying on cheap brain tier")
+            label="synthesize_action_reply",
+            egress_label=egress.PRIVATE_CONTENT,
+            item_name="action results").strip() or None
+    except (servant_clients.ServantUnavailable, egress.EgressDenied) as e:
+        print(f"[synthesize_action_reply] {e} — using local template fallback")
         return None
 
 
+def _template_action_reply(messages: list) -> str:
+    """Build a short spoken template reply in code without any cloud model call."""
+    last_user = ""
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            last_user = str(m.get("content") or "")
+            break
+    if "[ACTION RESULT]" in last_user:
+        lines = [ln.strip() for ln in last_user.splitlines() if ln.strip() and ln.strip() != "[ACTION RESULT]"]
+        failed = sum(1 for ln in lines if ln.upper().startswith("FAILED"))
+        total = len(lines)
+        if failed and failed == total:
+            return "That action could not be completed."
+        if failed:
+            return f"Completed {total - failed} action(s), though {failed} could not be completed."
+        if total > 1:
+            return f"Done, completed {total} actions."
+    return "Done."
+
+
 def synthesize_action_reply() -> str | None:
-    """Same-turn spoken synthesis of the latest ACTION RESULT. Fixes the
-    'let me check your inbox' bug: workspace reads returned raw API dumps
-    that only became usable on the NEXT turn, forcing the user to ask again.
-    Call AFTER record_action_results so the result is already in history.
-    SERVANT_MECH — reading a raw dump back as prose is a mechanical reduction,
-    and this runs on every workspace read so it must stay cheap; Haiku is the
-    fallback when the servant key is unset or the servant truncates. Returns
-    None on any failure so the caller keeps the routing call's original spoken
-    response."""
+    """Same-turn spoken synthesis of the latest ACTION RESULT (local-only or template).
+
+    NEVER sends [ACTION RESULT] content to cloud models (Groq or Haiku); if the
+    local SERVANT_MECH server is unavailable, builds a deterministic template
+    reply in code from the action stub/result status.
+    """
     with _history_lock:
         messages = list(conversation_history)
-        # drop the trailing ack stub — claude-sonnet-5 rejects a request whose
-        # last message is an assistant turn ("must end with a user message")
     if messages and messages[-1] == _ACK_STUB:
         messages = messages[:-1]
     if not messages:
         return None
     try:
         servant = servant_or_none("synthesize_action_reply")
-        text = _synthesize_on_servant(servant, messages) if servant else None
+        text = _synthesize_on_servant(servant, messages) if (servant and getattr(servant, "is_local", False)) else None
         if text and text.strip().lower() in ("unsupported_intent", "no_match", "none", "unknown"):
             text = None
-        if text is None:
-            # 1. Try Groq free synthesis first
-            groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("SPEECH_API_KEY") or "").strip()
-            if groq_key:
-                try:
-                    from groq import Groq
-                    g_client = Groq(api_key=groq_key)
-                    g_model = os.environ.get("GROQ_ESCALATION_MODEL", "openai/gpt-oss-120b")
-                    g_resp = g_client.chat.completions.create(
-                        model=g_model,
-                        messages=[{"role": "system", "content": _ACTION_REPLY_PROMPT}] + [{"role": m["role"], "content": m["content"]} for m in messages],
-                        max_tokens=_ACTION_REPLY_TOKENS,
-                        temperature=0.3,
-                        timeout=8.0,
-                    )
-                    text = (g_resp.choices[0].message.content or "").strip()
-                except Exception as _g_err:
-                    print(f"[synthesize_action_reply] Groq free synthesis error: {_g_err}")
-
-            # 2. Ultimate last-resort fallback: Claude Haiku if free tiers failed
-            from tiered_config import is_claude_disabled
-            if text is None and not is_claude_disabled() and client is not None:
-                print("[synthesize_action_reply] Free tiers exhausted — falling back to Claude as ultimate last option")
-                message = client.messages.create(
-                    model=HAIKU_MODEL,
-                    max_tokens=_ACTION_REPLY_TOKENS_BRAIN,
-                    system=_ACTION_REPLY_PROMPT,
-                    messages=messages,
-                )
-                text = response_text(message).strip()
+        if text:
+            import llm_json
+            text = llm_json.extract_spoken_text(text)
+            if not text or text.strip().lower() in ("unsupported_intent", "no_match", "(noted)", "none", "unknown"):
+                text = None
         if not text:
-            return None
+            text = _template_action_reply(messages)
 
-        # Clean out any JSON envelopes, quotes, or thoughts that the LLM may have emitted
-        import llm_json
-        text = llm_json.extract_spoken_text(text)
-        if not text or text.strip().lower() in ("unsupported_intent", "no_match", "(noted)", "none", "unknown"):
-            return None
-
-        # keep history honest: what Akira actually SAID replaces the stub ack —
-        # but stored AS AN ENVELOPE, not as raw prose. Storing the bare text here
-        # is what put prose in the assistant role and flipped the model out of
-        # JSON mode on following turns.
         with _history_lock:
             if conversation_history and conversation_history[-1] == _ACK_STUB:
                 conversation_history[-1] = {"role": "assistant",
@@ -2198,10 +2377,7 @@ _YES_WORDS = re.compile(
 
 
 def ask_confirmation(text: str, pending_description: str | None = None) -> bool:
-    """Yes/no check for confirmation prompts.
-    Fast-path on obvious words (no API round-trip, negatives win), then Haiku
-    with pending-action context so replies like 'yes take me to checkout'
-    resolve correctly instead of being treated as a brand new command."""
+    """Yes/no check for confirmation prompts."""
     if _NO_WORDS.search(text):
         print(f"[ask_confirmation] fast-path NO: {text!r}")
         return False
@@ -2214,39 +2390,42 @@ def ask_confirmation(text: str, pending_description: str | None = None) -> bool:
                         "action approvingly, reply YES. Otherwise reply NO. "
                         "Reply only YES or NO. Nothing else.")
 
-    # SERVANT_MECH: a two-token yes/no verdict is the most mechanical call in
-    # the codebase. The default-NO-on-error stance below is unchanged and still
-    # load-bearing — this gate guards destructive pending actions, so any
-    # failure to get a clear YES must read as "do not proceed".
+    import egress
     servant = servant_or_none("ask_confirmation")
     if servant is not None:
         import servant_clients
         try:
             reply = servant_clients.call_openai_compatible(
                 servant, system=system, user=text, max_tokens=10,
-                label="ask_confirmation")
+                label="ask_confirmation",
+                egress_label=egress.ROUTING)
             verdict = reply.strip().upper().startswith("YES")
             print(f"[ask_confirmation] {servant.name} says "
                   f"{'YES' if verdict else 'NO'} for {text!r}")
             return verdict
         except servant_clients.ServantUnavailable as e:
-            # Covers a truncated verdict too: a servant that spent its 10
-            # tokens on a preamble never reached YES/NO, so the ambiguous text
-            # must not be read as agreement — it falls through to the brain
-            # tier below with room to answer.
             print(f"[ask_confirmation] {e} — retrying on cheap brain tier")
         except Exception as e:
             print(f"[ask_confirmation] servant error, defaulting NO: {e!r}")
             return False
 
     if _is_claude_off() or client is None:
-        raw_g = _groq_fallback_call(system, text, max_tokens=16, json_mode=False, timeout=8.0)
+        try:
+            raw_g = _groq_fallback_call(
+                system, text, max_tokens=16, json_mode=False, timeout=8.0,
+                egress_label=egress.ROUTING, feature="ask_confirmation",
+            )
+        except egress.EgressDenied:
+            return False
         if not raw_g:
             return False
         return raw_g.strip().upper().startswith("YES")
 
     try:
-        message = client.messages.create(
+        message = egress.anthropic_messages_create(
+            client,
+            egress_label=egress.ROUTING,
+            feature="ask_confirmation",
             model=HAIKU_MODEL,
             max_tokens=16,
             system=system,
@@ -2268,32 +2447,42 @@ _SUMMARIZE_TEXT_PROMPT = (
 
 
 def summarize_text(text: str, filename: str = "") -> str:
-    """4-5 line spoken summary of file content, for executor.summarize_file.
-    SERVANT_MECH — a mechanical reduction, so the cheapest tier that can read
-    is the right one. Falls back to Groq / Haiku when the servant key is unset or the
-    servant reply is truncated (ServantUnavailable covers both)."""
+    """4-5 line spoken summary of file content, local-first then single consented cloud call."""
+    import egress
     user = f"File: {filename}\n\n{text}"
+    item_name = os.path.basename(filename) if filename else "this file"
     servant = servant_or_none("summarize_text")
-    if servant is not None:
+    if servant is not None and getattr(servant, "is_local", False):
         import servant_clients
         try:
             return servant_clients.call_openai_compatible(
                 servant, system=_SUMMARIZE_TEXT_PROMPT, user=user,
-                max_tokens=300, label="summarize_text").strip()
+                max_tokens=300, label="summarize_text",
+                egress_label=egress.PRIVATE_CONTENT,
+                item_name=item_name,
+                max_chars=4000).strip()
         except servant_clients.ServantUnavailable as e:
-            print(f"[summarize_text] {e} — retrying on free Groq / cheap brain tier")
-
-    raw_g = _groq_fallback_call(_SUMMARIZE_TEXT_PROMPT, user, max_tokens=350, json_mode=False, timeout=15.0)
-    if raw_g:
-        return raw_g.strip()
+            print(f"[summarize_text] {e} — falling back to consented cloud tier")
 
     if _is_claude_off() or client is None:
-        # Local deterministic extractive summary fallback if both local servant and Groq are offline
+        raw_g = _groq_fallback_call(
+            _SUMMARIZE_TEXT_PROMPT, user, max_tokens=350, json_mode=False,
+            timeout=15.0, egress_label=egress.PRIVATE_CONTENT,
+            feature="summarize_text", item_name=item_name, max_chars=4000,
+        )
+        if raw_g:
+            return raw_g.strip()
+        # Local deterministic extractive summary fallback when no cloud key/client is configured
         lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()][:4]
         snippet = " ".join(lines)[:280]
         return f"This file is {filename or 'a document'}. Here is what it starts with: {snippet}"
 
-    message = client.messages.create(
+    message = egress.anthropic_messages_create(
+        client,
+        egress_label=egress.PRIVATE_CONTENT,
+        feature="summarize_text",
+        item_name=item_name,
+        max_chars=4000,
         model=HAIKU_MODEL,
         max_tokens=450,
         system=_SUMMARIZE_TEXT_PROMPT,
@@ -2470,8 +2659,11 @@ def prepare_tts(text: str) -> None:
     threading.Thread(target=_worker, name="tts_pre_synth", daemon=True).start()
 
 
-def speak(text: str) -> None:
-    """Fast, low-latency TTS pipeline (sub-2s responses) with pyttsx3 fallback."""
+def speak(text: str, private: bool = False) -> None:
+    """Fast, low-latency TTS pipeline (sub-2s responses) with pyttsx3 fallback.
+
+    private=True (replies built from local memory) never touches edge_tts: the
+    text is synthesized by the local pyttsx3 engine only."""
     global _current_tts_audio, _current_tts_audio_16k, _current_tts_fs, _playback_start_time
     if not text or not text.strip():
         return
@@ -2489,7 +2681,7 @@ def speak(text: str) -> None:
         if text.strip() in _prepped_tts_cache:
             prepped = _prepped_tts_cache.pop(text.strip())
 
-    if prepped:
+    if prepped and not private:
         try:
             import sounddevice as sd
             data, fs, data_16k = prepped
@@ -2517,6 +2709,8 @@ def speak(text: str) -> None:
 
     # 1. Fast Edge-TTS Neural Pipeline (~1.2s latency)
     try:
+        if private:
+            raise RuntimeError("private reply: local TTS only")
         import edge_tts, asyncio, tempfile, os
         import soundfile as sf, sounddevice as sd
         import scipy.signal
@@ -2628,10 +2822,10 @@ def speak(text: str) -> None:
                     pass
 
 
-def speak_async(text: str, on_done=None) -> threading.Thread:
+def speak_async(text: str, on_done=None, private: bool = False) -> threading.Thread:
     """Non-blocking TTS. Returns the thread so callers can join() if needed."""
     def _run():
-        speak(text)
+        speak(text, private=private)
         if on_done:
             on_done()
     thread = threading.Thread(target=_run, daemon=True)

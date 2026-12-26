@@ -43,29 +43,94 @@ _KNOWN_APP_PROCESSES: dict[str, str] = {
 }
 
 
+_KNOWN_APP_ALIASES: dict[str, str] = {
+    "google chrome": "Google Chrome",
+    "chrome": "Google Chrome",
+    "brave browser": "Brave Browser",
+    "brave": "Brave Browser",
+    "microsoft edge": "Microsoft Edge",
+    "edge": "Microsoft Edge",
+    "mozilla firefox": "Mozilla Firefox",
+    "firefox": "Mozilla Firefox",
+    "visual studio code": "Visual Studio Code",
+    "vs code": "Visual Studio Code",
+    "vscode": "Visual Studio Code",
+    "microsoft word": "Microsoft Word",
+    "word": "Microsoft Word",
+    "microsoft excel": "Microsoft Excel",
+    "excel": "Microsoft Excel",
+    "microsoft powerpoint": "Microsoft PowerPoint",
+    "powerpoint": "Microsoft PowerPoint",
+    "spotify": "Spotify",
+    "windows terminal": "Windows Terminal",
+    "terminal": "Windows Terminal",
+    "powershell": "PowerShell",
+    "command prompt": "Command Prompt",
+    "notepad": "Notepad",
+    "slack": "Slack",
+    "discord": "Discord",
+    "zoom": "Zoom",
+    "obs studio": "OBS Studio",
+    "vlc media player": "VLC Media Player",
+    "vlc": "VLC Media Player",
+    "calculator": "Calculator",
+    "file explorer": "File Explorer",
+    "explorer": "File Explorer",
+    "obsidian": "Obsidian",
+}
+
+
+def generalize_app_name(raw_name: str | None) -> str | None:
+    """Map a raw process name or window title to a canonical application name.
+    Returns None if no known application matches (never returns raw window titles).
+    """
+    if not raw_name:
+        return None
+    s = str(raw_name).strip().lower()
+    if not s or s == "unknown":
+        return None
+    if s in _KNOWN_APP_PROCESSES:
+        return _KNOWN_APP_PROCESSES[s]
+    if s in _KNOWN_APP_ALIASES:
+        return _KNOWN_APP_ALIASES[s]
+    # Check suffix after ' - ' first (e.g. 'Secret Doc - Google Chrome' -> 'Google Chrome')
+    if " - " in s:
+        suffix = s.rsplit(" - ", 1)[-1].strip()
+        if suffix in _KNOWN_APP_ALIASES:
+            return _KNOWN_APP_ALIASES[suffix]
+        if suffix in _KNOWN_APP_PROCESSES:
+            return _KNOWN_APP_PROCESSES[suffix]
+    for exe_name, app_name in _KNOWN_APP_PROCESSES.items():
+        if app_name.lower() in s or exe_name[:-4] in s.split():
+            return app_name
+    for alias, app_name in _KNOWN_APP_ALIASES.items():
+        if alias in s:
+            return app_name
+    return None
+
+
 def get_generalized_applications(open_windows: list[str] | None = None) -> list[str]:
     """Return a clean, generalized list of running desktop applications.
     Never reveals specific document names, confidential sheet titles, or private file paths.
     """
     apps = set()
-    try:
-        import psutil
-        for p in psutil.process_iter(["name"]):
-            try:
-                pname = (p.info.get("name") or "").lower()
-                if pname in _KNOWN_APP_PROCESSES:
-                    apps.add(_KNOWN_APP_PROCESSES[pname])
-            except Exception:
-                pass
-    except Exception:
-        pass
-
     if open_windows:
         for w in open_windows:
-            w_str = str(w).strip()
-            for exe_name, app_name in _KNOWN_APP_PROCESSES.items():
-                if app_name.lower() in w_str.lower():
-                    apps.add(app_name)
+            g = generalize_app_name(w)
+            if g:
+                apps.add(g)
+    else:
+        try:
+            import psutil
+            for p in psutil.process_iter(["name"]):
+                try:
+                    pname = (p.info.get("name") or "").lower()
+                    if pname in _KNOWN_APP_PROCESSES:
+                        apps.add(_KNOWN_APP_PROCESSES[pname])
+                except Exception:
+                    pass
+        except Exception:
+            pass
 
     return sorted(list(apps))
 
@@ -130,11 +195,7 @@ def generalize_tab_title_and_url(title: str | None, url: str | None) -> str | No
             return parts[-2].capitalize()
 
     if title:
-        if " - " in title:
-            suffix = title.split(" - ")[-1].strip()
-            if suffix.lower() not in ("google chrome", "brave", "edge", "firefox"):
-                return suffix[:20]
-        return title[:20].strip()
+        return generalize_app_name(title)
 
     return None
 
@@ -252,7 +313,8 @@ class SessionContextCache:
             tabs = []
 
         note_ctx = ""
-        if callable(get_note_fn):
+        from feature_flags import obsidian_enabled
+        if callable(get_note_fn) and obsidian_enabled():
             try:
                 note_ctx = get_note_fn() or ""
             except Exception:
@@ -293,10 +355,10 @@ class SessionContextCache:
         )
 
     def compute_delta(self, prev: DesktopState, curr: DesktopState) -> dict[str, Any]:
-        """Compute minimal delta dictionary containing only changed fields."""
+        """Compute minimal generalized delta dictionary for cloud-bound context (no raw titles, URLs, or notes)."""
         delta: dict[str, Any] = {}
 
-        # 1. Running apps and tabs tracking
+        # 1. Generalized running apps
         prev_apps_set = set(prev.running_apps)
         curr_apps_set = set(curr.running_apps)
         opened_apps = [a for a in curr.running_apps if a not in prev_apps_set]
@@ -306,64 +368,46 @@ class SessionContextCache:
         if closed_apps:
             delta["closed_apps"] = closed_apps
 
+        # 2. Generalized browser tabs (service/domain names only)
         prev_tabs_set = set(prev.running_tabs)
         curr_tabs_set = set(curr.running_tabs)
         opened_tabs = [t for t in curr.running_tabs if t not in prev_tabs_set]
         closed_tabs = [t for t in prev.running_tabs if t not in curr_tabs_set]
-        if opened_tabs:
-            delta["opened_tabs"] = opened_tabs
-        if closed_tabs:
-            delta["closed_tabs"] = closed_tabs
+        if opened_tabs or closed_tabs:
+            delta["tabs_changed"] = True
+            if opened_tabs:
+                delta["opened_tabs"] = opened_tabs[:8]
+            if closed_tabs:
+                delta["closed_tabs"] = closed_tabs[:8]
 
-        # 1. Foreground app
-        if curr.foreground_app != prev.foreground_app:
+        prev_active_tab = (
+            generalize_tab_title_and_url(prev.tabs[0].get("title"), prev.tabs[0].get("url"))
+            if prev.tabs else None
+        )
+        curr_active_tab = (
+            generalize_tab_title_and_url(curr.tabs[0].get("title"), curr.tabs[0].get("url"))
+            if curr.tabs else None
+        )
+        if curr_active_tab and curr_active_tab != prev_active_tab:
+            delta["active_tab"] = curr_active_tab
+
+        # 3. Generalized foreground app
+        prev_fg = generalize_app_name(prev.foreground_app) or "unknown"
+        curr_fg = generalize_app_name(curr.foreground_app) or "unknown"
+        if curr_fg != prev_fg:
             delta["foreground_app_changed"] = True
-            delta["new_foreground_app"] = curr.foreground_app
+            delta["new_foreground_app"] = curr_fg
 
-        # 2. Windows
-        prev_win = prev.open_windows
-        curr_win = curr.open_windows
-        if curr_win != prev_win:
-            prev_win_set = set(prev_win)
-            curr_win_set = set(curr_win)
-            opened = [w for w in curr_win if w not in prev_win_set]
-            closed = [w for w in prev_win if w not in curr_win_set]
-
-            if curr_win and (not prev_win or curr_win[0] != prev_win[0]):
-                delta["active_window_changed"] = True
-                delta["new_window"] = curr_win[0]
-            if opened:
-                delta["opened_windows"] = opened[:5]
-            if closed:
-                delta["closed_windows"] = closed[:5]
-
-        # 3. Tabs
-        prev_tab_titles = [t["title"] for t in prev.tabs if t.get("title")]
-        curr_tab_titles = [t["title"] for t in curr.tabs if t.get("title")]
-        if curr_tab_titles != prev_tab_titles:
-            prev_tabs_set = set(prev_tab_titles)
-            curr_tabs_set = set(curr_tab_titles)
-            opened_tabs = [t for t in curr_tab_titles if t not in prev_tabs_set]
-            closed_tabs = [t for t in prev_tab_titles if t not in curr_tabs_set]
-
-            if opened_tabs or closed_tabs:
-                delta["tabs_changed"] = True
-                if opened_tabs:
-                    delta["opened_tabs"] = opened_tabs[:8]
-                if closed_tabs:
-                    delta["closed_tabs"] = closed_tabs[:8]
-            if curr_tab_titles and (not prev_tab_titles or curr_tab_titles[0] != prev_tab_titles[0]):
-                delta["active_tab"] = curr_tab_titles[0]
-
-        # 4. URL
-        if curr.current_url != prev.current_url:
+        # 4. Generalized URL (service/domain only, never query strings or paths)
+        prev_url_gen = generalize_tab_title_and_url(None, prev.current_url) or "none"
+        curr_url_gen = generalize_tab_title_and_url(None, curr.current_url) or "none"
+        if curr_url_gen != prev_url_gen:
             delta["url_changed"] = True
-            delta["new_url"] = curr.current_url or "none"
+            delta["new_url"] = curr_url_gen
 
-        # 5. Note context
-        if curr.note_context != prev.note_context:
+        # 5. Note presence only (never raw note names or note content)
+        if bool(curr.note_context) != bool(prev.note_context):
             delta["note_changed"] = True
-            delta["new_note"] = curr.note_context
 
         if not delta:
             return {"changed": False}
@@ -396,7 +440,7 @@ class SessionContextCache:
             if state.previous_sessions_summary else ""
         )
 
-        note_block = f"[NOTE CONTEXT]\n{state.note_context}\n\n" if state.note_context else ""
+        note_block = "[NOTE CONTEXT]\nObsidian active\n\n" if state.note_context else ""
 
         return (
             "[SESSION START]\n"

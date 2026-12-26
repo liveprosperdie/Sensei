@@ -40,6 +40,7 @@ FAILURE POLICY — two different failures, two different answers
 
 import os
 import json
+from urllib.parse import urlparse
 import time
 
 import requests
@@ -61,6 +62,20 @@ class ServantUnavailable(RuntimeError):
     completion — never for a merely malformed reply body, which is our bug and
     must surface rather than be papered over.
     """
+
+
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
+
+
+def is_local_url(url: str) -> bool:
+    """True when URL resolves to an explicit loopback host."""
+    if not url or not isinstance(url, str):
+        return False
+    try:
+        host = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return host in _LOCAL_HOSTS
 
 
 class Tier:
@@ -87,7 +102,7 @@ class Tier:
         key = (os.environ.get(self.key_env) or "").strip()
         if key:
             return key
-        if "localhost" in self.base_url or "127.0.0.1" in self.base_url or "ngrok" in self.base_url:
+        if self.is_local:
             return "local"
         return None
 
@@ -98,7 +113,7 @@ class Tier:
     @property
     def is_local(self) -> bool:
         """True when this tier points at a local llama-server or local endpoint."""
-        return "localhost" in self.base_url or "127.0.0.1" in self.base_url or "ngrok" in self.base_url
+        return is_local_url(self.base_url)
 
     def __repr__(self) -> str:
         return f"<Tier {self.name} {self.model}>"
@@ -143,7 +158,10 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
                            messages: list | None = None,
                            max_tokens: int, json_mode: bool = False,
                            timeout: float = DEFAULT_TIMEOUT,
-                           label: str = "") -> str:
+                           label: str = "",
+                           egress_label: str | None = None,
+                           item_name: str = "this content",
+                           max_chars: int = 4000) -> str:
     """POST one completion to an OpenAI-compatible endpoint. Returns the text.
 
     Shared by both tiers because the wire format is identical between them —
@@ -186,6 +204,20 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
         body["lora"] = [{"id": tier.lora_index, "scale": 1.0}]
 
     url = f"{tier.base_url}/chat/completions"
+    import egress
+    user_text = egress.extract_user_text(turns, fallback_text=user or "")
+    decision = egress.check(
+        url=url,
+        label=egress_label,
+        payload=body,
+        feature=tag,
+        item_name=item_name,
+        max_chars=max_chars,
+        text_to_truncate=user_text,
+    )
+    if decision.locality == "CLOUD" and decision.label != egress.ROUTING:
+        body["messages"] = [{"role": "system", "content": system}, *egress.truncate_messages(turns, decision.max_chars)]
+
     started = time.monotonic()
     try:
         resp = requests.post(
@@ -242,7 +274,10 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
 
 
 def call_json(tier: Tier, *, system: str, user: str, max_tokens: int,
-              timeout: float = DEFAULT_TIMEOUT, label: str = "") -> tuple:
+              timeout: float = DEFAULT_TIMEOUT, label: str = "",
+              egress_label: str | None = None,
+              item_name: str = "this content",
+              max_chars: int = 4000) -> tuple:
     """Servant call whose reply must be JSON. Returns (parsed, info).
 
     Routed through llm_json.parse for the same reason brain-tier JSON calls
@@ -261,7 +296,10 @@ def call_json(tier: Tier, *, system: str, user: str, max_tokens: int,
 
     raw = call_openai_compatible(tier, system=system, user=user,
                                  max_tokens=max_tokens, json_mode=True,
-                                 timeout=timeout, label=label)
+                                 timeout=timeout, label=label,
+                                 egress_label=egress_label,
+                                 item_name=item_name,
+                                 max_chars=max_chars)
     parsed, info = llm_json.parse(raw)
     if parsed is None:
         raise ServantJSONError(

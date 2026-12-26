@@ -86,6 +86,7 @@ def sheets_control(action: str, parameter: str | None = None) -> dict:
         if len(parts) < 2 or not parts[0].strip() or not parts[1].strip():
             return {"success": False,
                     "message": "Generate needs a spreadsheet name and a brief of the data wanted."}
+        import egress
         import gemini_content
         gen = gemini_content.generate(
             parts[1].strip(),
@@ -94,8 +95,14 @@ def sheets_control(action: str, parameter: str | None = None) -> dict:
             "semicolons, first row as headers. Example: Name,Age;Alice,30;Bob,25. "
             "No markdown, no commentary, and no commas or semicolons inside "
             "cell values.",
-            "short")
+            "short",
+            egress_label=egress.PRIVATE_CONTENT,
+            feature="sheets_control.generate",
+            item_name=parts[0].strip() or "spreadsheet brief",
+            max_chars=4000)
         if not gen["success"]:
+            if gen.get("egress_denied"):
+                return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
             return gen
         data = _grid(gen["text"])
         if not data:

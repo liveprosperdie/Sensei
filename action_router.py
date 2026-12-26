@@ -130,6 +130,7 @@ ROLLBACK: dict[str, Rollback] = {
     "index_stats": Rollback.SAFE,
     "summarize_file": Rollback.SAFE,
     "read_clipboard": Rollback.SAFE,
+    "recall": Rollback.SAFE,            # reads local notes; nothing to undo
     "speak_clipboard": Rollback.SAFE,
     "performance_stats": Rollback.SAFE,
     "background_status": Rollback.SAFE,
@@ -187,6 +188,7 @@ ROLLBACK: dict[str, Rollback] = {
     # hijacking seam (swapped wallet address, a command staged for the user's
     # next paste), so the guard must clear it BEFORE the content lands, not after.
     "write_clipboard": Rollback.UNSAFE,
+    "remember": Rollback.UNSAFE,        # appends to a local note file; no prior value captured
     "generate_to_clipboard": Rollback.UNSAFE,
 
     # ── NOT ROLLBACK-SAFE ────────────────────────────────────────────────
@@ -314,7 +316,7 @@ A_ADJACENT: frozenset[str] = frozenset({
     "vscode_control", "spotify_control",
     "calendar_control", "docs_control", "sheets_control", "slides_control",
     "gmail_control", "gmail_compose", "office_control", "obsidian_control",
-    "file_to_doc", "search_image",
+    "file_to_doc", "search_image", "remember",
     "delete_files", "move_files", "organize_files", "organize_folder",
     "bulk_rename_files",
 })

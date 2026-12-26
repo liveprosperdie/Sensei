@@ -42,32 +42,26 @@ def _observe_turn_blocking(user_text: str):
             prompt_dump.capture_payload("Memory Observer", _OBSERVER_PROMPT, user_text)
         except Exception:
             pass
-        # We try local GUARD adapter first; fall back to model_pool on Free tier
+        # LOCAL ONLY. The utterance may be private, so there is no cloud fallback:
+        # if the local GUARD is down (or is not actually a local endpoint) this
+        # turn is skipped silently.
         text = None
+        if not servant_clients.GUARD.is_local:
+            return
+        import egress
         try:
             result = servant_clients.call_openai_compatible(
                 tier=servant_clients.GUARD,
                 system=_OBSERVER_PROMPT,
                 user=user_text,
                 max_tokens=150,
-                label="memory_observer"
+                label="memory_observer",
+                egress_label=egress.PRIVATE_CONTENT,
+                item_name="user utterance"
             )
             text = result.strip()
         except Exception:
-            try:
-                import model_pool
-                pool = model_pool.get_pool()
-                if pool.get_available_endpoints():
-                    call_res = pool.call_model(
-                        messages=[{"role": "user", "content": user_text}],
-                        system=_OBSERVER_PROMPT,
-                        json_mode=True,
-                        timeout=10.0,
-                        max_tokens=150,
-                    )
-                    text = call_res.text.strip()
-            except Exception:
-                pass
+            return
 
         if not text:
             return

@@ -47,7 +47,7 @@ _EXPLICIT_ALWAYS_FRESH_ACTIONS = frozenset({
     # Screen / audio capture
     "screenshot", "background_status",
     # Procedural memory controls & system wiping
-    "wipe_all_memory",
+    "wipe_all_memory", "remember", "recall", "forget",
     # Google Workspace mutators (except pure list/search)
     "gmail_control", "gmail_compose", "docs_control", "sheets_control", "slides_control",
     # Obsidian note mutations

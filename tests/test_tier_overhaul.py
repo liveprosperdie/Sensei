@@ -236,6 +236,9 @@ class TestTierAndPricingOverhaul(unittest.TestCase):
         self.assertTrue(obj_gmail["parameter"].startswith("generate|sarah|"))
 
         # Obsidian note routes to obsidian_control (not generic text file)
+        # Obsidian is cut by default; this assertion is about the enabled routing.
+        os.environ["AKIRA_ENABLE_OBSIDIAN"] = "1"
+        self.addCleanup(os.environ.pop, "AKIRA_ENABLE_OBSIDIAN", None)
         msgs_obs = [{"role": "user", "content": "write a note in obsidian about project roadmap"}]
         reply_obs = gemini_head._try_fast_pattern_route(msgs_obs)
         self.assertIsNotNone(reply_obs)

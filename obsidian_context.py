@@ -47,8 +47,9 @@ _focus_mode = False
 
 
 def is_focus_mode() -> bool:
+    import feature_flags
     with _lock:
-        return _focus_mode
+        return _focus_mode and feature_flags.obsidian_enabled()
 
 
 def set_focus_mode(active: bool) -> bool:
@@ -119,7 +120,11 @@ def session_line() -> str:
 
     Never raises and never blocks longer than the API timeout — a missing
     plugin, a closed Obsidian, or a missing key all yield "".
+    Always "" while Obsidian is disabled (AKIRA_ENABLE_OBSIDIAN=0).
     """
+    import feature_flags
+    if not feature_flags.obsidian_enabled():
+        return ""
     try:
         import obsidian_api
         if not obsidian_api.is_configured():

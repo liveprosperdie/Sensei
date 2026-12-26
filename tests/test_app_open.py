@@ -115,25 +115,23 @@ class TestAppOpenSecurity(unittest.TestCase):
         self.assertIn("</untrusted_external_context>", msg)
 
     def test_session_context_wrapped_in_untrusted_context(self):
-        """_build_session_context in akira.py wraps browser and window titles in <untrusted_external_context>."""
+        """_build_session_context in akira.py outputs generalized app names only and drops raw tab titles/URLs."""
         src = _extract_build_session_context()
-        self.assertIn("<untrusted_external_context>", src)
-        self.assertIn("</untrusted_external_context>", src)
 
-        # Test execution with stubs
+        # Test execution with stubs (use unique session_id so cache always evaluates turn 1)
         import types
         ns = {
-            "get_all_tabs": lambda: [{"title": "Untrusted Website Title"}],
-            "get_pc_context": lambda: {"open_windows": ["Notepad"], "current_url": "https://suspicious.io"},
-            "obsidian_context": types.SimpleNamespace(session_line=lambda: "Personal note")
+            "get_all_tabs": lambda: [{"title": "Untrusted Website Title", "url": "https://suspicious.io"}],
+            "get_pc_context": lambda: {"open_windows": ["Notepad"], "current_url": "https://suspicious.io", "foreground_app": "Notepad"},
+            "obsidian_context": types.SimpleNamespace(session_line=lambda: "Personal note"),
+            "_active_session_id": "test_app_open_sess",
         }
         exec(src, ns)
         fn = ns["_build_session_context"]
         out = fn()
-        self.assertIn("<untrusted_external_context>", out)
-        self.assertIn("Untrusted Website Title", out)
-        self.assertIn("https://suspicious.io", out)
-        self.assertIn("</untrusted_external_context>", out)
+        self.assertIn("Notepad", out)
+        self.assertNotIn("Untrusted Website Title", out)
+        self.assertNotIn("suspicious.io", out)
 
 
 if __name__ == "__main__":

@@ -95,9 +95,9 @@ class TestSessionContextCache(unittest.TestCase):
         self.assertTrue(delta_obj.get("changed"))
         self.assertTrue(delta_obj.get("foreground_app_changed"))
         self.assertEqual(delta_obj.get("new_foreground_app"), "Spotify")
-        self.assertTrue(delta_obj.get("active_window_changed"))
-        self.assertEqual(delta_obj.get("new_window"), "Spotify")
-        self.assertIn("Spotify", delta_obj.get("opened_windows", []))
+        self.assertIn("Spotify", delta_obj.get("opened_apps", []))
+        self.assertNotIn("opened_windows", delta_obj)
+        self.assertNotIn("new_window", delta_obj)
         # Tabs did not change
         self.assertNotIn("tabs_changed", delta_obj)
 
@@ -157,8 +157,8 @@ class TestSessionContextCache(unittest.TestCase):
         delta_obj = json.loads(delta_line)
 
         self.assertTrue(delta_obj.get("tabs_changed"))
-        self.assertEqual(delta_obj.get("opened_tabs"), ["Tab C"])
-        self.assertEqual(delta_obj.get("closed_tabs"), ["Tab A"])
+        self.assertEqual(delta_obj.get("opened_tabs"), ["C"])
+        self.assertEqual(delta_obj.get("closed_tabs"), ["A"])
 
     def test_corruption_fallback_to_full_context(self):
         """Hard cap: If diff computation fails or state is corrupted, fall back to full context and reset cache."""
@@ -248,8 +248,8 @@ class TestSessionContextCache(unittest.TestCase):
         self.assertNotIn("opened_windows", delta_obj)
         self.assertNotIn("closed_windows", delta_obj)
         self.assertNotIn("active_window_changed", delta_obj)
-        # Active tab was Tab A, now Tab B
-        self.assertEqual(delta_obj.get("active_tab"), "Tab B")
+        # Active tab was Tab A (http://a.com -> A), now Tab B (http://b.com -> B)
+        self.assertEqual(delta_obj.get("active_tab"), "B")
 
 
 if __name__ == "__main__":

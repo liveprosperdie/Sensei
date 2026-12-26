@@ -78,7 +78,11 @@ def generate_conversation_reply(user_text: str, timeout: float = 4.0) -> str | N
             "Never output <think> tags or internal thoughts; speak directly to the user."
         )
 
-        response = client.chat.completions.create(
+        import egress
+        response = egress.groq_chat_create(
+            client,
+            egress_label=egress.ROUTING,
+            feature="speech_head.generate_conversation_reply",
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
@@ -129,7 +133,12 @@ def generate_document_content(brief: str, length: str = "short", timeout: float 
 
         max_tokens = 500 if length == "short" else 1500
 
-        response = client.chat.completions.create(
+        import egress
+        response = egress.groq_chat_create(
+            client,
+            egress_label=egress.PRIVATE_CONTENT,
+            feature="speech_head.generate_document_content",
+            item_name="document brief",
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},

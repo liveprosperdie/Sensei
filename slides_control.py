@@ -75,6 +75,7 @@ def slides_control(action: str, parameter: str | None = None) -> dict:
         # keynotes; anything bigger should be asked for explicitly per slide.
         count = int(sub[2]) if len(sub) > 2 and sub[2].strip().isdigit() else 5
         count = max(1, min(count, 15))
+        import egress
         import gemini_content
         gen = gemini_content.generate(
             sub[1].strip(),
@@ -83,8 +84,14 @@ def slides_control(action: str, parameter: str | None = None) -> dict:
             "Slide title::2-4 short sentences of slide body;;next title::body\n"
             "Separate slides with ;; and title from body with ::. "
             "No markdown, no numbering, no extra commentary.",
-            "short" if count <= 6 else "detailed")
+            "short" if count <= 6 else "detailed",
+            egress_label=egress.PRIVATE_CONTENT,
+            feature="slides_control.generate",
+            item_name=sub[0].strip() or "presentation brief",
+            max_chars=4000)
         if not gen["success"]:
+            if gen.get("egress_denied"):
+                return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
             return gen
         slides = _slides(gen["text"])
         if not slides:

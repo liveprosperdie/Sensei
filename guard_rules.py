@@ -258,10 +258,14 @@ ACTION_RULES: dict[str, Rule] = {
     "office_control": SUB_FREE_TEXT_UNSCREENED,
     # ── Obsidian ──────────────────────────────────────────────────────────
     "obsidian_control": SUB_VAULT,
+    # ── Local memory (memory_store; never leaves the device) ───────────────
+    "remember": SUB_FREE_TEXT_UNSCREENED,  # "topic|text"; text is free text (may hold '|' and risky words)
+    "recall": OPT_OPAQUE_TEXT,             # optional query, opaque
+    "forget": OPAQUE_TEXT,                 # required query, opaque; confirmation-gated via akira.DANGEROUS_ACTIONS
     # ── files ─────────────────────────────────────────────────────────────
     "create_file": SUB_FREE_TEXT,
     "read_file": OPAQUE_TEXT,
-    "read_more": SUB,
+    "read_more": OPT_TEXT,                 # handler ignores the parameter; "" must be legal (was SUB, which blocked "")
     "stop_reading": IGNORED,
     "write_file": SUB_FREE_TEXT,
     "edit_file": SUB_FREE_TEXT,
@@ -270,7 +274,7 @@ ACTION_RULES: dict[str, Rule] = {
     "index_stats": IGNORED,
     "open_file": OPAQUE_TEXT,
     "open_study_room": OPT_OPAQUE_TEXT,
-    "open_folder": OPAQUE_TEXT,
+    "open_folder": OPT_OPAQUE_TEXT,        # "" opens File Explorer (was OPAQUE_TEXT, which blocked "")
     "list_folder": OPT_OPAQUE_TEXT,
     "copy_files": SUB_FREE_TEXT,
     "move_files": SUB_FREE_TEXT,
@@ -308,7 +312,7 @@ ACTION_RULES: dict[str, Rule] = {
     "toggle_wifi": OPT_TEXT,
     "toggle_bluetooth": OPT_TEXT,
     "lock_pc": IGNORED,
-    "performance_stats": IGNORED,
+    "performance_stats": OPT_TEXT,         # optional "cpu"/"memory"/"disk" (was IGNORED, which blocked any arg)
     "clear_temp_files": IGNORED,
     "empty_recycle_bin": IGNORED,
     "clear_browser_cache": OPT_TEXT,

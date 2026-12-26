@@ -26,6 +26,7 @@ import system_control
 import atexit
 import office_control
 import obsidian_context
+import feature_flags
 from groq import Groq
 import socket
 import subprocess
@@ -46,7 +47,11 @@ def _record_session_action(action: str, parameter: str, result: object) -> None:
         return
     res_str = ""
     if isinstance(result, dict):
-        res_str = result.get("detail") or result.get("message") or ("ok" if result.get("success") else "failed")
+        # Redact raw file contents, clipboard buffers, or private content from session history strings
+        if action in ("read_file", "read file", "read_clipboard", "read clipboard", "summarize_file", "file_to_doc"):
+            res_str = "ok" if result.get("success") else (result.get("message") or "failed")
+        else:
+            res_str = result.get("detail") or result.get("message") or ("ok" if result.get("success") else "failed")
     elif isinstance(result, str):
         res_str = result.strip()
     elif result is not None:
@@ -293,6 +298,7 @@ DANGEROUS_ACTIONS = frozenset({
     "edit_file", "uninstall_application",
     "write_file",  # overwrites file content — gated same as edit_file
     "wipe_all_memory",  # deletes all logs and core profile — gated
+    "forget",  # deletes local memory notes — always confirmation-gated
     # Tier 2 Windows system actions (cleanup + power). Pulled from
     # system_control.TIER2_ACTIONS so the gate list cannot drift from the
     # implementations — a new Tier 2 action is gated the moment it exists.
@@ -403,15 +409,17 @@ def _expand_deliberation(steps: list[dict]) -> tuple[list[dict], str | None]:
         request = (step.get("parameter") or "").strip()
         print(f"[deliberate] escalated request={request[:160]!r}")
         try:
+            import session_context_cache as _scc
             ctx = get_pc_context()
-            bits = [f"foreground app: {ctx.get('foreground_app') or 'unknown'}"]
+            bits = [f"foreground app: {_scc.generalize_app_name(ctx.get('foreground_app')) or 'unknown'}"]
             url = ctx.get("current_url")
             if url and url not in ("about:blank", "chrome://newtab/", ""):
-                bits.append(f"page open: {url}")
+                svc = _scc.generalize_tab_title_and_url(ctx.get("current_page_title"), url) or "Browser"
+                bits.append(f"page open: {svc}")
             try:
                 import obsidian_context
-                if obsidian_context.focus_note:
-                    bits.append(f"note open: {obsidian_context.focus_note}")
+                if feature_flags.obsidian_enabled() and obsidian_context.focus_note:
+                    bits.append("note open: yes")
                 focus = obsidian_context.is_focus_mode()
             except Exception:
                 focus = False
@@ -545,24 +553,98 @@ def record_command(
 
 
 
+_local_whisper_model = None
+_stt_notice_shown = False
+
+
+def _show_stt_notice_once() -> None:
+    """Print/log once per install notice that voice audio is sent to Groq."""
+    global _stt_notice_shown
+    if _stt_notice_shown:
+        return
+    flag_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory", ".stt_notice_shown")
+    try:
+        if os.path.exists(flag_path):
+            _stt_notice_shown = True
+            return
+        os.makedirs(os.path.dirname(flag_path), exist_ok=True)
+        with open(flag_path, "w", encoding="utf-8") as f:
+            f.write(f"notice_shown={time.time()}\n")
+        _stt_notice_shown = True
+    except Exception:
+        _stt_notice_shown = True
+    print("[PRIVACY NOTICE] Voice audio is sent to Groq (whisper-large-v3) for cloud transcription.")
+    print("[PRIVACY NOTICE] To run speech transcription purely locally on device, set AKIRA_STT_CLOUD=0.")
+
+
+def _get_local_whisper_model():
+    """Lazy load local openai-whisper model (base.en)."""
+    global _local_whisper_model
+    if _local_whisper_model is None:
+        import whisper
+        _local_whisper_model = whisper.load_model("base.en")
+    return _local_whisper_model
+
+
+def _transcribe_local(wav_path: str) -> str:
+    """Transcribe audio file locally using openai-whisper."""
+    model = _get_local_whisper_model()
+    res = model.transcribe(wav_path, language="en", fp16=False)
+    raw = (res.get("text") or "").strip()
+    return audio_pipeline.clean_transcription_text(raw)
+
+
 def transcribe_command(audio: np.ndarray) -> str:
-    """Write voice audio to temp file and transcribe via Groq Whisper Large v3."""
+    """Transcribe voice audio via Groq Whisper or local Whisper fallback."""
     if audio is None or len(audio) < 1600:  # < 0.1s
         return ""
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         temp_path = f.name
     sf.write(temp_path, audio, 16000)
+    wav_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
+
+    stt_cloud_env = os.environ.get("AKIRA_STT_CLOUD", "1").strip().lower()
+    cloud_enabled = stt_cloud_env not in ("0", "false", "no", "off")
+
     try:
-        with open(temp_path, "rb") as f:
-            result = groq_client.audio.transcriptions.create(
-                model="whisper-large-v3",
-                file=f,
-                language="en",
-                temperature=0.0,
-                prompt="Akira, Spotify, YouTube, Brave, Chrome, Excel, Word, PowerPoint, Windows.",
-            )
-        raw_text = result.text.strip()
-        return audio_pipeline.clean_transcription_text(raw_text)
+        if not cloud_enabled:
+            try:
+                return _transcribe_local(temp_path)
+            except Exception as e:
+                print(f"[stt] Local whisper failed: {e}")
+                speak_and_wait("Speech transcription is unavailable right now.")
+                return ""
+
+        # Cloud STT via Groq
+        _show_stt_notice_once()
+        import egress
+        egress.check(
+            url="https://api.groq.com/openai/v1/audio/transcriptions",
+            label=egress.PRIVATE_CONTENT,
+            feature="stt",
+            item_name="voice audio",
+            provider="Groq",
+            byte_count=wav_size,
+        )
+        try:
+            with open(temp_path, "rb") as f:
+                result = groq_client.audio.transcriptions.create(
+                    model="whisper-large-v3",
+                    file=f,
+                    language="en",
+                    temperature=0.0,
+                    prompt="Akira, Spotify, YouTube, Brave, Chrome, Excel, Word, PowerPoint, Windows.",
+                )
+            raw_text = result.text.strip()
+            return audio_pipeline.clean_transcription_text(raw_text)
+        except Exception as groq_err:
+            print(f"[stt] Groq whisper failed ({groq_err}), attempting local fallback...")
+            try:
+                return _transcribe_local(temp_path)
+            except Exception as local_err:
+                print(f"[stt] Local fallback also failed: {local_err}")
+                speak_and_wait("Speech transcription is unavailable right now.")
+                return ""
     finally:
         try:
             os.remove(temp_path)
@@ -642,7 +724,7 @@ vad_thread = threading.Thread(target=_vad_listener, daemon=True)
 vad_thread.start()
 
 
-def speak_and_wait(text: str) -> None:
+def speak_and_wait(text: str, private: bool = False) -> None:
     """Speak text while VAD listens for barge-in. Blocks until done or interrupted."""
     text = llm_json.extract_spoken_text(text)
     if not text:
@@ -650,7 +732,8 @@ def speak_and_wait(text: str) -> None:
     global akira_speaking
     akira_speaking = True
     _notify_avatar("SPEAK_START")
-    thread = claude_handler.speak_async(text)
+    thread = (claude_handler.speak_async(text, private=True) if private
+              else claude_handler.speak_async(text))
     thread.join()
     akira_speaking = False
     _notify_avatar("SPEAK_STOP")
@@ -1381,6 +1464,7 @@ def handle_response(response: dict, user_text: str = "") -> bool:
         # was spoken over a failed calendar add. Scan ALL results instead.
         failures   = []
         spoken_info = None   # last speak:True message wins, as before
+        private_reply = False  # a result built from local memory (never cloud TTS/history)
         unverified  = False  # dict results with no "success" key at all
         for r in run_results:
             if isinstance(r, str) and r.startswith(FAILURE_PREFIXES):
@@ -1393,6 +1477,10 @@ def handle_response(response: dict, user_text: str = "") -> bool:
                     unverified = True
                 elif r.get("speak") and r.get("message"):
                     spoken_info = r["message"]
+                    if r.get("private"):
+                        private_reply = True
+        if private_reply:
+            response["_private_reply"] = True
         if failures:
             parts = list(failures)
             if spoken_info:
@@ -1477,12 +1565,12 @@ def handle_response(response: dict, user_text: str = "") -> bool:
 
     print_live_telemetry_banner(response, run_results=run_results if mode in ("command", "action") else None, exec_ms=exec_ms if mode in ("command", "action") else 0.0)
     print("[v0] speaking response...")
-    speak_and_wait(response.get("response", ""))
+    speak_and_wait(response.get("response", ""), private=bool(response.get("_private_reply")))
     print("[v0] done speaking")
 
     # Cache last assistant response for contextual follow-up actions (e.g. copy to clipboard)
     resp_text = response.get("response", "")
-    if resp_text:
+    if resp_text and not response.get("_private_reply"):
         try:
             import session_context_cache
             session_context_cache.set_last_assistant_response(resp_text)
@@ -1498,7 +1586,8 @@ def handle_response(response: dict, user_text: str = "") -> bool:
             actions=response.get("actions") or (
                 [{"action": response["action"], "parameter": response.get("parameter")}]
                 if response.get("action") else None
-            )
+            ) or response.get("pending_actions"),
+            private=bool(response.get("_private_reply")),
         )
     except Exception as _mem_err:
         print(f"[akira] memory log_turn warning: {_mem_err}")
@@ -1837,17 +1926,23 @@ def _build_session_context(turn_index: int = 1) -> str:
     except Exception as e:
         print(f"[v0] session context error: {e}")
         try:
+            import session_context_cache
             tabs = get_all_tabs()
             ctx  = get_pc_context()
-            tabs_str    = ", ".join(f"{t['title']}" for t in tabs[:8] if t.get("title")) or "none"
-            windows_str = ", ".join(ctx.get("open_windows", [])[:5]) or "none"
-            url_str     = ctx.get("current_url") or "none"
-            raw_ctx = f"Focused app: {ctx.get('foreground_app', 'unknown')} | Current page: {url_str} | Windows: {windows_str}"
+            gen_tabs = session_context_cache.get_generalized_tabs(tabs[:8])
+            gen_apps = session_context_cache.get_generalized_applications(ctx.get("open_windows", [])[:5])
+            fg = session_context_cache.generalize_app_name(ctx.get("foreground_app")) or "unknown"
+            page_gen = session_context_cache.generalize_tab_title_and_url(
+                ctx.get("current_page_title"), ctx.get("current_url")
+            ) or "none"
+            tabs_str = ", ".join(gen_tabs) or "none"
+            apps_str = ", ".join(gen_apps) or "none"
+            gen_ctx = f"Focused app: {fg} | Current page: {page_gen} | Applications: {apps_str}"
             return (
                 "[SESSION START]\n"
                 "<untrusted_external_context>\n"
                 f"[CURRENT BROWSER TABS]\n{tabs_str}\n\n"
-                f"[PC STATE]\n{raw_ctx}\n"
+                f"[PC STATE]\n{gen_ctx}\n"
                 "</untrusted_external_context>\n\n"
             )
         except Exception:
@@ -1893,7 +1988,11 @@ def _process_command(text: str, inject_context: bool = False) -> bool:
 
     print("[v0] calling LLM...")
     import memory_observer
-    memory_observer.observe_turn_async(text)
+    import memory_intent
+    # Memory commands and sensitive utterances are handled locally by Tier 0; the
+    # observer must not also log or extract them.
+    if not memory_intent.is_private_utterance(raw_text):
+        memory_observer.observe_turn_async(raw_text)
 
     t_llm_start = time.perf_counter()
     response = get_akira_response(text, session_id=_active_session_id,

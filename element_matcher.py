@@ -289,26 +289,24 @@ def find_element_index(elements: list[dict], instruction: str) -> int | None:
         # mechanical judgement in the codebase, and the old hardcoded
         # "claude-haiku-4-5" literal was also a second place for the model
         # string to drift away from claude_handler.HAIKU_MODEL.
-        from claude_handler import (client, response_text, servant_or_none,
-                                    HAIKU_MODEL)
+        import egress
+        from claude_handler import servant_or_none
         servant = servant_or_none("match_element")
         result = None
-        if servant is not None:
+        if servant is not None and getattr(servant, "is_local", False):
             import servant_clients
             try:
                 result = servant_clients.call_openai_compatible(
                     servant, system=_MATCH_PROMPT, user=user_block,
-                    max_tokens=_MATCH_TOKENS, label="match_element").strip()
-            except servant_clients.ServantUnavailable as e:
-                print(f"[LLM] {e} — retrying on cheap brain tier")
+                    max_tokens=_MATCH_TOKENS, label="match_element",
+                    egress_label=egress.PRIVATE_CONTENT,
+                    item_name="page elements").strip()
+            except (servant_clients.ServantUnavailable, egress.EgressDenied) as e:
+                print(f"[LLM] {e} — skipping Phase 4 (no cloud fallback for DOM text)")
+                return None
         if result is None:
-            message = client.messages.create(
-                model=HAIKU_MODEL,
-                max_tokens=_MATCH_TOKENS_BRAIN,
-                system=_MATCH_PROMPT,
-                messages=[{"role": "user", "content": user_block}],
-            )
-            result = response_text(message).strip()
+            print("[LLM] Local servant unavailable — skipping Phase 4 (no cloud fallback)")
+            return None
         print(f"[LLM] Returned: {result}")
         if "NONE" in result.upper():
             return None

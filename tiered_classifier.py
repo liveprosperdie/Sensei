@@ -849,8 +849,15 @@ def _build_action_rules_spec() -> str:
     except Exception:
         return ""
 
+    try:
+        import feature_flags
+        _obs_on = feature_flags.obsidian_enabled()
+    except Exception:
+        _obs_on = False
     items = []
     for name in sorted(rules.keys()):
+        if name == "obsidian_control" and not _obs_on:
+            continue
         r = rules[name]
         if r.max_fields == 0:
             desc = "no param"
@@ -889,6 +896,12 @@ _CONVERSATION_PATTERNS: tuple[str, ...] = (
 def _build_router_system_prompt() -> str:
     """Construct the system prompt for direct action-envelope generation with Akira personality."""
     rules_spec = _build_action_rules_spec()
+    try:
+        import memory_store
+        _mem_hint = memory_store.hint_if_enabled()
+    except Exception:
+        _mem_hint = ""
+    memory_block = f"\n### LOCAL MEMORY\n{_mem_hint}\n" if _mem_hint else ""
     return f"""### IDENTITY & PERSONALITY
 You are Akira (also called Sensei), an intelligent, highly responsive, voice-first desktop companion for Windows.
 - Tone: Direct, confident, helpful, articulate, and sharp. Never sound robotic, preachy, or overly formal.
@@ -990,7 +1003,7 @@ User: "Who are you and what can you do?"
 
 ### ALLOWED ACTIONS & PARAMETER SHAPES (ACTION_RULES spec):
 {rules_spec}
-"""
+{memory_block}"""
 
 
 _LAST_ROUTER_TELEMETRY: dict[str, Any] = {}
@@ -1083,6 +1096,98 @@ def _is_compound_utterance(text: str) -> bool:
             return True
 
     return False
+
+
+def _memory_envelope(intent: str, arg: str) -> dict[str, Any]:
+    """Command envelope for one memory step. Spoken text is FIXED (never echoes
+    the note) because it goes to TTS and history. forget is pending + confirmed."""
+    import memory_store
+    if intent == "remember":
+        param = f"{memory_store.infer_topic(arg)}|{arg}"
+        return {"mode": "command", "action": "remember", "parameter": param,
+                "actions": [{"action": "remember", "parameter": param}],
+                "response": "Saving that to my local memory.",
+                "confirmation_required": False, "end_session": False}
+    if intent == "recall":
+        return {"mode": "command", "action": "recall", "parameter": arg,
+                "actions": [{"action": "recall", "parameter": arg}],
+                "response": "Checking my local notes.",
+                "confirmation_required": False, "end_session": False}
+    n = memory_store.count_matches(arg)
+    if n == 0:
+        return {"mode": "conversation", "end_session": False,
+                "response": "I don't have any notes matching that, so there's nothing to forget."}
+    ask = (f"I found {n} note{'s' if n != 1 else ''} matching that. "
+           "Should I delete them from my local memory?")
+    return {"mode": "command", "action": "", "parameter": "", "actions": [],
+            "pending_actions": [{"action": "forget", "parameter": arg}],
+            "confirmation_required": True, "confirmation_message": ask,
+            "response": ask, "end_session": False}
+
+
+def _local_reply(text: str) -> dict[str, Any]:
+    return {"mode": "conversation", "response": text, "end_session": False,
+            "_private_reply": True}
+
+
+def _try_memory_fast_path(utterance: str) -> dict[str, Any] | None:
+    """Tier 0: remember / recall / forget and sensitive content, handled with NO
+    model call and NO cloud routing of the private part.
+
+    * whole utterance a memory command  -> local envelope
+    * "<other> and/then <memory command>" -> memory clause local; ONLY the other
+      clause is routed normally (it never contains the memory text)
+    * sensitive content (passwords, PINs, OTPs, card numbers, keys, long digit or
+      token strings): with a memory-intent word it is saved; otherwise it is not
+      sent anywhere and the user is told so locally.
+    """
+    try:
+        import feature_flags
+        if not feature_flags.local_memory_enabled():
+            return None
+        import memory_intent
+    except Exception:
+        return None
+    t = (utterance or "").strip()
+    if not t:
+        return None
+
+    split = memory_intent.split_for_memory(t)
+    if split:
+        head, intent, arg = split
+        mem_env = _memory_envelope(intent, arg)
+        if head and mem_env.get("mode") == "command":
+            other = classify_and_synthesize(head)
+            if other and other.get("mode") == "command" and other.get("actions"):
+                mem_env = dict(mem_env)
+                mem_env["actions"] = list(other["actions"]) + list(mem_env.get("actions", []))
+                first = mem_env["actions"][0] if mem_env["actions"] else {}
+                mem_env["action"] = first.get("action", mem_env.get("action", ""))
+                mem_env["parameter"] = first.get("parameter", mem_env.get("parameter", ""))
+                spoken_other = str(other.get("response", "")).rstrip(".")
+                mem_env["response"] = (f"{spoken_other}. {mem_env['response']}"
+                                       if spoken_other else mem_env["response"])
+            elif other and other.get("mode") == "command" and other.get("pending_actions"):
+                pass  # keep the memory step only; never merge two confirmations
+            elif not other or other.get("escalate"):
+                mem_env = dict(mem_env)
+                mem_env["response"] += " I couldn't make out the other part, say it again."
+        validated = _validate_groq_envelope(mem_env)
+        if validated.get("escalate"):
+            return _local_reply("I couldn't do that memory request: "
+                                "it matched a blocked pattern, so nothing was saved.")
+        return validated
+
+    if memory_intent.is_sensitive(t):
+        if memory_intent.has_intent_word(t):
+            validated = _validate_groq_envelope(_memory_envelope("remember", memory_intent.clean(t)))
+            if not validated.get("escalate"):
+                return validated
+            return _local_reply("I couldn't save that: it matched a blocked pattern.")
+        if _try_fast_path_regex(t):
+            return None  # a plain local command (e.g. "open password manager")
+        return _local_reply(memory_intent.SENSITIVE_REPLY)
+    return None
 
 
 def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
@@ -1258,11 +1363,49 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
     return None
 
 
+def _sanitize_delta_context(delta_context: str | None) -> str:
+    """Rebuild any [PC STATE] content strictly from session_context_cache generalization."""
+    if not delta_context or not delta_context.strip():
+        return ""
+    if "[PC STATE]" not in delta_context:
+        return delta_context.strip()
+    try:
+        import session_context_cache
+        ctx = session_context_cache.get_context()
+        raw_win = getattr(ctx, "active_window", "") or getattr(ctx, "foreground_app", "") or ""
+        raw_url = getattr(ctx, "active_url", "") or getattr(ctx, "current_url", "") or ""
+        safe_app = session_context_cache.generalize_window_title(raw_win) if raw_win else ""
+        safe_url = session_context_cache.generalize_url(raw_url) if raw_url else ""
+        parts = [p for p in (safe_app, safe_url) if p and p != "Unknown"]
+        safe_line = "[PC STATE] Active: " + (", ".join(parts) if parts else "Desktop")
+    except Exception:
+        safe_line = "[PC STATE] Active: Desktop"
+
+    out_lines: list[str] = []
+    in_pc_block = False
+    for line in delta_context.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("[PC STATE]"):
+            out_lines.append(safe_line)
+            in_pc_block = True
+            continue
+        if in_pc_block:
+            if not stripped:
+                in_pc_block = False
+                out_lines.append(line)
+            elif stripped.startswith("["):
+                in_pc_block = False
+                out_lines.append(line)
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines).strip()
+
+
 def _call_groq_router(utterance: str, delta_context: str | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
     """Send ONE Groq call to synthesize the action envelope directly.
     
     EXPLICIT CONTEXT BOUNDS:
-    - Receives ONLY raw utterance and format_delta_context() output.
+    - Receives ONLY raw utterance and sanitized format_delta_context() output.
     - NEVER receives core_profile.md, conversation history, file/clipboard contents, or full context.
     """
     groq_key = (os.environ.get("GROQ_API_KEY") or "").strip()
@@ -1273,8 +1416,9 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
     model = os.environ.get("GROQ_ROUTER_MODEL", os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"))
 
     user_content = utterance.strip()
-    if delta_context and delta_context.strip():
-        user_content = f"{delta_context.strip()}\n\nUser utterance: {user_content}"
+    safe_delta = _sanitize_delta_context(delta_context)
+    if safe_delta:
+        user_content = f"{safe_delta}\n\nUser utterance: {user_content}"
 
     messages = [
         {"role": "system", "content": _build_router_system_prompt()},
@@ -1286,9 +1430,13 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
     t_call_start = time.perf_counter()
     try:
         from groq import Groq
+        import egress
         client = Groq(api_key=groq_key)
         try:
-            resp = client.chat.completions.create(
+            resp = egress.groq_chat_create(
+                client,
+                egress_label=egress.ROUTING,
+                feature="tiered_classifier._call_groq_router",
                 model=model,
                 messages=messages,
                 response_format={"type": "json_object"},
@@ -1304,11 +1452,14 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
                 fallback_key = (os.environ.get("SPEECH_API_KEY") or groq_key).strip()
                 fallback_client = Groq(api_key=fallback_key)
                 used_model = fallback_model
-                logger.warning("[tiered_classifier] Model %s rate limited (429) — failing over to %s with key %s...", model, fallback_model, fallback_key[:8])
+                logger.warning("[tiered_classifier] Model %s rate limited (429) — failing over to %s", model, fallback_model)
 
                 # Enforce strict < 1000 limit for Qwen on Groq (250 tokens is more than enough for router JSON)
                 qwen_max_tokens = min(router_max_tokens, 280)
-                resp = fallback_client.chat.completions.create(
+                resp = egress.groq_chat_create(
+                    fallback_client,
+                    egress_label=egress.ROUTING,
+                    feature="tiered_classifier._call_groq_router.fallback",
                     model=fallback_model,
                     messages=messages,
                     response_format={"type": "json_object"},
@@ -1565,6 +1716,33 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
     if not cleaned:
         return {"mode": "conversation", "response": "I didn't catch that. Could you repeat?", "end_session": False}
 
+    # Phase 0: local memory commands. Handled BEFORE any model call, compound or
+    # not, because the utterance itself can be private ("remember that ...").
+    try:
+        mem_env = _try_memory_fast_path(cleaned)
+    except Exception as _mem_err:
+        logger.warning("[tiered_classifier] memory fast path failed: %s", _mem_err)
+        try:
+            import memory_intent
+            private = memory_intent.is_private_utterance(cleaned)
+        except Exception:
+            private = False
+        if private:  # never let a private utterance fall through to a cloud router
+            return {"mode": "conversation", "end_session": False, "_private_reply": True,
+                    "response": "I couldn't handle that locally, so I didn't send it anywhere."}
+        mem_env = None
+    if mem_env:
+        _ROUTING_METRICS["phase_1_regex_hits"] += 1
+        _LAST_ROUTER_TELEMETRY.clear()
+        _LAST_ROUTER_TELEMETRY.update({
+            "model": "local_memory_fast_path", "param_class": "0-token Reflex",
+            "endpoint": "local_fast_path (<1ms)", "delta_context_sent": None,
+            "user_content_sent": "[local memory command]",
+            "groq_latency_ms": 0.05, "raw_reply": "[redacted]", "is_escalation": False,
+        })
+        mem_env.setdefault("_private_reply", True)
+        return mem_env
+
     # Phase 1: Safe Compound-Gated Local Fast-Path (Atomic only)
     if not _is_compound_utterance(cleaned):
         fast_env = _try_fast_path_regex(cleaned)
@@ -1618,8 +1796,9 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
         '{"mode": "conversation", "response": "<natural spoken voice reply>", "end_session": false}.'
     )
     user_prompt = utterance.strip()
-    if delta_context and delta_context.strip():
-        user_prompt = f"{delta_context.strip()}\n\nUser request: {user_prompt}"
+    safe_delta = _sanitize_delta_context(delta_context)
+    if safe_delta:
+        user_prompt = f"{safe_delta}\n\nUser request: {user_prompt}"
 
     messages = [
         {"role": "system", "content": sys_prompt},
@@ -1630,9 +1809,13 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
     t_call_start = time.perf_counter()
     try:
         from groq import Groq
+        import egress
         client = Groq(api_key=groq_key)
         try:
-            resp = client.chat.completions.create(
+            resp = egress.groq_chat_create(
+                client,
+                egress_label=egress.ROUTING,
+                feature="tiered_classifier.escalate_to_free_brain",
                 model=model,
                 messages=messages,
                 response_format={"type": "json_object"},
@@ -1646,7 +1829,10 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
                 fallback_key = (os.environ.get("SPEECH_API_KEY") or groq_key).strip()
                 fallback_client = Groq(api_key=fallback_key)
                 logger.warning("[tiered_classifier] Free escalation model %s rate limited, trying %s with secondary key", model, fallback_model)
-                resp = fallback_client.chat.completions.create(
+                resp = egress.groq_chat_create(
+                    fallback_client,
+                    egress_label=egress.ROUTING,
+                    feature="tiered_classifier.escalate_to_free_brain.fallback",
                     model=fallback_model,
                     messages=messages,
                     response_format={"type": "json_object"},

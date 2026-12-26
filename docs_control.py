@@ -66,6 +66,7 @@ def docs_control(action: str, parameter: str | None = None) -> dict:
             return {"success": False,
                     "message": "Generate needs a document title and a brief of what to write."}
         length = sub[2].strip().lower() if len(sub) > 2 and sub[2].strip() else "short"
+        import egress
         import gemini_content
         gen = gemini_content.generate(
             sub[1].strip(),
@@ -74,8 +75,14 @@ def docs_control(action: str, parameter: str | None = None) -> dict:
             "(e.g., '1. EXECUTIVE OVERVIEW', '2. ARCHITECTURAL FOUNDATIONS'). "
             "Use clean bullet points ('• ') for lists and key takeaways. "
             "Do not use markdown hashes (no '###') or asterisks.",
-            length)
+            length,
+            egress_label=egress.PRIVATE_CONTENT,
+            feature="docs_control.generate",
+            item_name=sub[0].strip() or "document brief",
+            max_chars=4000)
         if not gen["success"]:
+            if gen.get("egress_denied"):
+                return {"success": False, "speak": True, "message": egress.DENIED_SPOKEN_MESSAGE}
             return gen
         res = google_mcp.call("workspace", "create_google_doc", {
             "name": sub[0].strip(), "content": gen["text"]})
