@@ -50,13 +50,13 @@ def is_media_playing() -> bool:
             if getattr(session, "State", None) != 1:  # AudioSessionStateActive == 1
                 continue
             proc = getattr(session, "Process", None)
-            if proc is not None and getattr(proc, "pid", None) == own_pid:
+            if proc is None or getattr(proc, "pid", None) == own_pid:
                 continue
             ctl = getattr(session, "_ctl", None)
             if ctl is None:
                 continue
             meter = ctl.QueryInterface(IAudioMeterInformation)
-            if float(meter.GetPeakValue()) > 1e-4:
+            if float(meter.GetPeakValue()) > 0.005:
                 return True
         except Exception:
             continue
@@ -90,7 +90,7 @@ class AdaptiveNoiseFloor:
 
     def __init__(
         self,
-        min_floor: float = 50.0,
+        min_floor: float = 15.0,
         max_floor: float = 1200.0,
         initial_floor: float | None = None,
         alpha: float = 0.05,
@@ -151,7 +151,7 @@ class AdaptiveNoiseFloor:
         if silent_rms:
             ambient = float(np.median(silent_rms))
             self.last_ambient_rms = ambient
-            self.current_floor = self._clamp(ambient * 1.6 + 35.0)
+            self.current_floor = self._clamp(ambient * 1.6 + 15.0)
         if device_signature is not None:
             self.device_signature = device_signature
         self.last_calibrated_at = time.time()
@@ -174,7 +174,7 @@ class AdaptiveNoiseFloor:
             return False
         if vad_conf >= self.speech_vad_threshold:
             return False
-        target = self._clamp(float(rms) * 1.6 + 35.0)
+        target = self._clamp(float(rms) * 1.6 + 15.0)
         # Bound per-step movement to keep gradual transitions even if a single frame spikes
         step = self.alpha * (target - self.current_floor)
         max_step = max(2.0, (self.max_floor - self.min_floor) * 0.02)
@@ -280,6 +280,7 @@ def record_command_vad(
     initial_timeout_s: float = 3.5,
     noise_floor: AdaptiveNoiseFloor | None = None,
     media_playing_fn=None,
+    live_level_cb=None,
 ) -> np.ndarray | None:
     """Record command from PyAudio stream using energy-aware Silero VAD speech tracking.
     
@@ -354,6 +355,8 @@ def record_command_vad(
 
         if not speech_detected:
             ambient_rms_list.append(chunk_rms)
+            if callable(live_level_cb) and (total_frames % 5 == 0):
+                live_level_cb(chunk_rms, conf, energy_threshold)
             if noise_floor is not None:
                 media_active = bool(media_playing_fn()) if callable(media_playing_fn) else False
                 noise_floor.update_silent(chunk_rms, conf, akira_speaking=False, media_playing=media_active)
@@ -368,7 +371,8 @@ def record_command_vad(
             # include harmless transient spikes that shouldn't set the floor).
             if len(ambient_rms_list) >= 3:
                 rolling_avg = float(np.mean(ambient_rms_list[-30:]))
-                adaptive_thresh = max(energy_threshold, rolling_avg * 2.0 + 80.0)
+                margin = 15.0 if noise_floor is not None else 80.0
+                adaptive_thresh = max(energy_threshold, rolling_avg * 2.0 + margin)
             else:
                 adaptive_thresh = energy_threshold
 

@@ -718,7 +718,10 @@ def local_serving_status(hw: Hardware | None = None, auto_start: bool | None = N
     or if AKIRA_AUTO_START_LOCAL_SERVER=1 is set.
     """
     if auto_start is None:
-        auto_start = (hw is None) or os.environ.get("AKIRA_AUTO_START_LOCAL_SERVER", "").strip().lower() in ("1", "true", "yes")
+        if os.environ.get("AKIRA_NO_LLAMA_AUTOSTART", "").strip().lower() in ("1", "true", "yes"):
+            auto_start = False
+        else:
+            auto_start = (hw is None) or os.environ.get("AKIRA_AUTO_START_LOCAL_SERVER", "").strip().lower() in ("1", "true", "yes")
 
     report = capability(hw)
     runtime = runtime_verified(hw=hw or report.hardware, auto_start=auto_start)

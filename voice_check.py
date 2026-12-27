@@ -20,6 +20,8 @@ import sys
 import time
 import numpy as np
 
+os.environ.setdefault("AKIRA_NO_LLAMA_AUTOSTART", "1")
+
 import akira
 import audio_pipeline
 import claude_handler
@@ -162,7 +164,22 @@ def run_benchmark_stt_mode(rounds: int = 4, calibrate_s: float = 4.0) -> int:
         for idx in range(max(1, rounds)):
             label = prompts[idx] if idx < len(prompts) else f"Sample {idx + 1}"
             print(f"\n[BENCH] Prompt {idx + 1}/{rounds}: Say {label}")
-            audio = akira.record_command(initial_timeout_s=7.0, max_duration_s=12.0)
+            print("        Speak NOW! (listening...)", flush=True)
+            akira.flush_stream()
+            audio = audio_pipeline.record_command_vad(
+                akira.stream,
+                akira.vad_model,
+                initial_timeout_s=8.0,
+                max_duration_s=12.0,
+                noise_floor=akira.noise_floor_tracker,
+                media_playing_fn=audio_pipeline.is_media_playing,
+                live_level_cb=lambda rms, conf, th: print(
+                    f"\r        [mic] rms={rms:6.1f} vad={conf:.2f} floor={th:5.1f}   ",
+                    end="",
+                    flush=True,
+                ),
+            )
+            print()
             if audio is None:
                 print(f"[BENCH] Skipped sample {idx + 1} (no speech detected).")
                 continue
