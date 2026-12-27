@@ -13,6 +13,7 @@ from .db import (
     init_schema,
     get_or_create_folder,
     get_or_create_extension,
+    reconstruct_folder_path,
     _db_lock
 )
 
@@ -23,7 +24,8 @@ def scan_directory_tree(
     scope_config: Optional[IndexScopeConfig] = None,
     batch_size: int = 2000,
     progress_callback: Optional[Callable[[int, str], None]] = None,
-    scope: Optional[IndexScopeConfig] = None
+    scope: Optional[IndexScopeConfig] = None,
+    pause_check_fn: Optional[Callable[[], bool]] = None,
 ) -> int:
     """
     Walk a root directory tree, pruning excluded directories at walk time,
@@ -33,9 +35,11 @@ def scan_directory_tree(
         scope_config = scope or IndexScopeConfig()
     total_files_indexed = 0
     file_batch = []
-    content_queue = []
 
     for dirpath, dirnames, filenames in os.walk(root_dir):
+        while pause_check_fn is not None and pause_check_fn():
+            time.sleep(0.25)
+
         # 1. Prune excluded directories at walk time so they are never traversed
         dirnames[:] = [
             d for d in dirnames
@@ -142,6 +146,122 @@ def initial_scan(
         print(f"[file_index.scanner] warning exporting directory map: {_exp_err}")
 
     return total_indexed
+
+
+def rescan_changed_files(
+    db_path: str,
+    roots: Optional[List[str]] = None,
+    scope_config: Optional[IndexScopeConfig] = None,
+    pause_check_fn: Optional[Callable[[], bool]] = None,
+) -> dict[str, Any]:
+    """Incremental rescan after indexing resumes from LIGHT -> HEAVY mode.
+
+    Finds files added, modified (size or mtime changed), or deleted while
+    indexing was paused, updates SQLite tables, and queues new/modified
+    documents for content extraction.
+    """
+    conn = get_connection(db_path)
+    init_schema(conn)
+    scope_cfg = scope_config or IndexScopeConfig()
+
+    if not roots:
+        roots = [d["root"] for d in get_available_drives() if os.path.exists(d["root"])]
+    norm_roots = [os.path.normpath(r) for r in roots if r and os.path.exists(r)]
+    if not norm_roots:
+        return {"added": 0, "updated": 0, "deleted": 0, "paused": False}
+
+    def _under_roots(path_str: str) -> bool:
+        for nr in norm_roots:
+            if path_str == nr or path_str.startswith(nr.rstrip(os.sep) + os.sep):
+                return True
+        return False
+
+    existing: dict[str, tuple[int, int, int]] = {}
+    folder_cache: dict[int, str] = {}
+    with _db_lock:
+        cur = conn.cursor()
+        cur.execute("SELECT id, folder_id, name, size, modified FROM files WHERE is_dir = 0;")
+        rows = cur.fetchall()
+        for fid, folder_id, name, sz, mtime in rows:
+            if folder_id not in folder_cache:
+                folder_cache[folder_id] = reconstruct_folder_path(conn, folder_id)
+            full_p = os.path.normpath(os.path.join(folder_cache[folder_id], name))
+            if _under_roots(full_p):
+                existing[full_p] = (int(fid), int(sz or 0), int(mtime or 0))
+
+    added = 0
+    updated = 0
+    deleted = 0
+    seen: set[str] = set()
+
+    for root in norm_roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            if pause_check_fn is not None and pause_check_fn():
+                return {"added": added, "updated": updated, "deleted": deleted, "paused": True}
+
+            dirnames[:] = [
+                d for d in dirnames
+                if not scope_cfg.is_excluded(d, os.path.join(dirpath, d))
+            ]
+
+            folder_id: Optional[int] = None
+            for fn in filenames:
+                full_p = os.path.normpath(os.path.join(dirpath, fn))
+                if scope_cfg.is_excluded(fn, full_p):
+                    continue
+                try:
+                    st = os.stat(full_p)
+                    size = int(st.st_size)
+                    mtime = int(st.st_mtime)
+                except (OSError, PermissionError):
+                    continue
+
+                seen.add(full_p)
+                prev = existing.get(full_p)
+                if prev is not None and prev[1] == size and prev[2] == mtime:
+                    continue
+
+                if folder_id is None:
+                    folder_id = get_or_create_folder(conn, dirpath)
+                _, ext = os.path.splitext(fn)
+                ext_lower = ext.lower()
+                ext_id = get_or_create_extension(conn, ext)
+
+                with _db_lock:
+                    with conn:
+                        cur = conn.cursor()
+                        if prev is not None:
+                            old_id = prev[0]
+                            cur.execute("DELETE FROM content_chunks WHERE file_id = ?;", (old_id,))
+                            cur.execute("DELETE FROM content_progress WHERE file_id = ?;", (old_id,))
+                            cur.execute("DELETE FROM files WHERE id = ?;", (old_id,))
+                            updated += 1
+                        else:
+                            added += 1
+
+                        cur.execute(
+                            "INSERT INTO files (folder_id, name, ext_id, size, modified, is_dir) VALUES (?, ?, ?, ?, ?, 0);",
+                            (folder_id, fn, ext_id, size, mtime),
+                        )
+                        new_id = cur.lastrowid
+                        if ext_lower in DEFAULT_CONTENT_EXTENSIONS and size < 20 * 1024 * 1024:
+                            cur.execute(
+                                "INSERT OR REPLACE INTO content_progress (file_id, status) VALUES (?, 'pending');",
+                                (new_id,),
+                            )
+
+    missing_ids = [meta[0] for p, meta in existing.items() if p not in seen]
+    if missing_ids:
+        with _db_lock:
+            with conn:
+                cur = conn.cursor()
+                for old_id in missing_ids:
+                    cur.execute("DELETE FROM content_chunks WHERE file_id = ?;", (old_id,))
+                    cur.execute("DELETE FROM content_progress WHERE file_id = ?;", (old_id,))
+                    cur.execute("DELETE FROM files WHERE id = ?;", (old_id,))
+                    deleted += 1
+
+    return {"added": added, "updated": updated, "deleted": deleted, "paused": False}
 
 
 def export_directory_map(

@@ -133,3 +133,64 @@ def test_guard_parallel_defaults_false_and_reliability_true(monkeypatch):
     assert config.AKIRA_GUARD_PARALLEL is False
     assert load_mode.guard_parallel_enabled() is False
     assert load_mode.reliability_gate_enabled() is True
+
+
+def test_light_uses_windows_voice_and_skips_warmup_while_heavy_warms_background(monkeypatch):
+    import threading
+    import numpy as np
+    import claude_handler
+
+    monkeypatch.delenv("AKIRA_TTS_CLOUD", raising=False)
+    fake_engine = MagicMock()
+
+    # 1. In LIGHT mode: wait_for_kokoro_warmup returns immediately without joining,
+    #    and speak() uses Windows SAPI5 (pyttsx3) without calling Kokoro.
+    monkeypatch.setenv("AKIRA_LOAD_MODE", "light")
+    load_mode.current_mode()
+    slow_event = threading.Event()
+    t = threading.Thread(target=lambda: slow_event.wait(5.0), daemon=True)
+    t.start()
+    try:
+        with patch.object(claude_handler, "_kokoro_warmup_thread", t):
+            assert claude_handler.wait_for_kokoro_warmup(timeout=5.0) is False
+
+        with patch.object(claude_handler, "_get_kokoro_pipeline", side_effect=AssertionError("Kokoro must not run in LIGHT")), \
+             patch("claude_handler.pyttsx3") as mock_pyttsx3, \
+             patch("soundfile.read", return_value=(np.zeros(400, dtype=np.float32), 22050)), \
+             patch.object(claude_handler, "_play_tts_buffer") as mock_play:
+            mock_pyttsx3.init.return_value = fake_engine
+            claude_handler.speak("Light mode Windows voice")
+            assert claude_handler._last_tts_metrics["engine"] == "pyttsx3"
+            mock_play.assert_called_once()
+
+        # 2. Transition LIGHT -> HEAVY while Kokoro is still warming in background:
+        #    warmup_kokoro_async triggers on transition, and speak() uses Windows pyttsx3 until ready.
+        with patch.object(claude_handler, "_kokoro_ready", False), \
+             patch.object(claude_handler, "_kokoro_failed", False), \
+             patch.object(claude_handler, "warmup_kokoro_async", return_value=t) as mock_warm, \
+             patch.object(claude_handler, "_kokoro_warmup_thread", t), \
+             patch("claude_handler.pyttsx3") as mock_pyttsx3, \
+             patch("soundfile.read", return_value=(np.zeros(400, dtype=np.float32), 22050)), \
+             patch.object(claude_handler, "_play_tts_buffer") as mock_play:
+            mock_pyttsx3.init.return_value = fake_engine
+            monkeypatch.setenv("AKIRA_LOAD_MODE", "heavy")
+            assert load_mode.current_mode() == load_mode.HEAVY
+            mock_warm.assert_called_once()
+            claude_handler.speak("Still warming")
+            assert claude_handler._last_tts_metrics["engine"] == "pyttsx3"
+    finally:
+        slow_event.set()
+
+
+def test_never_loads_8b_server_in_either_mode(monkeypatch):
+    import hardware_gate
+
+    for m in ("light", "heavy"):
+        monkeypatch.setenv("AKIRA_LOAD_MODE", m)
+        ok, msg = hardware_gate.attempt_start_server(ngl=16)
+        assert ok is False
+        assert "disabled" in msg.lower()
+        with patch.object(hardware_gate, "is_server_healthy", return_value=False):
+            status = hardware_gate.local_serving_status()
+            assert status["can_serve_local"] is False
+

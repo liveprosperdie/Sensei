@@ -32,19 +32,28 @@ class IndexChangeHandler(FileSystemEventHandler):
         base = os.path.basename(norm)
         return self.scope_config.is_excluded(base, norm)
 
+    def _is_paused(self) -> bool:
+        try:
+            from . import is_indexing_paused
+            return is_indexing_paused()
+        except Exception:
+            return False
+
     def on_created(self, event: FileSystemEvent):
-        if not self._should_ignore(event.src_path):
+        if not self._is_paused() and not self._should_ignore(event.src_path):
             self.queue.put(("created", event.is_directory, event.src_path, None))
 
     def on_deleted(self, event: FileSystemEvent):
-        if not self._should_ignore(event.src_path):
+        if not self._is_paused() and not self._should_ignore(event.src_path):
             self.queue.put(("deleted", event.is_directory, event.src_path, None))
 
     def on_modified(self, event: FileSystemEvent):
-        if not event.is_directory and not self._should_ignore(event.src_path):
+        if not self._is_paused() and not event.is_directory and not self._should_ignore(event.src_path):
             self.queue.put(("modified", False, event.src_path, None))
 
     def on_moved(self, event: FileSystemEvent):
+        if self._is_paused():
+            return
         dest_ignored = self._should_ignore(event.dest_path)
         src_ignored = self._should_ignore(event.src_path)
         if not dest_ignored or not src_ignored:
@@ -100,6 +109,13 @@ class IndexWatcher:
     def _process_events_loop(self):
         conn = get_connection(self.db_path)
         while not self._stop_event.is_set():
+            try:
+                from . import is_indexing_paused
+                if is_indexing_paused():
+                    time.sleep(0.5)
+                    continue
+            except Exception:
+                pass
             try:
                 # Wait for next event with a 1-second timeout
                 item = self.event_queue.get(timeout=1.0)

@@ -601,55 +601,8 @@ def is_server_healthy(host: str = "127.0.0.1", port: int = 8081, timeout: float 
 
 def attempt_start_server(ngl: int, host: str = "127.0.0.1", port: int = 8081,
                          timeout_s: float = 15.0) -> tuple[bool, str]:
-    """Attempt non-blocking startup of llama-server on port 8081."""
-    global _SERVER_PROCESS
-    if is_server_healthy(host, port):
-        return True, f"server already running and healthy on {host}:{port}"
-
-    bin_path = find_llama_binary()
-    if not bin_path:
-        return False, "llama-server.exe binary not found in PATH or standard directories"
-
-    base_model, loras = find_model_paths()
-    if not base_model:
-        return False, "base model Llama-3-8B-Instruct.Q4_K_M.gguf not found"
-
-    cmd = [
-        bin_path,
-        "--model", base_model,
-        "-c", "2048",
-        "-np", "1",
-        "--port", str(port),
-        "-ngl", str(ngl),
-    ]
-    if loras:
-        cmd.extend(["--lora", ",".join(loras), "--lora-init-without-apply"])
-
-    creationflags = 0
-    if sys.platform.startswith("win"):
-        creationflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0x08000000
-
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags,
-        )
-        _SERVER_PROCESS = proc
-    except Exception as e:
-        return False, f"failed to launch llama-server: {e}"
-
-    deadline = time.time() + timeout_s
-    while time.time() < deadline:
-        if proc.poll() is not None:
-            return False, f"llama-server exited prematurely with code {proc.returncode}"
-        if is_server_healthy(host, port, timeout=0.5):
-            return True, f"llama-server successfully started on port {port} with -ngl {ngl}"
-        time.sleep(0.5)
-
-    _cleanup_server_process()
-    return False, f"llama-server failed to respond on port {port} within {timeout_s}s"
+    """Disabled: Akira never loads the 8B local llama-server in LIGHT or HEAVY mode."""
+    return False, "8B local llama-server loading is disabled"
 
 
 def runtime_verified(model_path: str | None = None,
@@ -712,16 +665,8 @@ def runtime_verified(model_path: str | None = None,
 
 
 def local_serving_status(hw: Hardware | None = None, auto_start: bool | None = None) -> dict:
-    """Hardware capability and runtime serving status together.
-
-    If auto_start is None: auto-starts when checking the live machine (hw is None)
-    or if AKIRA_AUTO_START_LOCAL_SERVER=1 is set.
-    """
-    if auto_start is None:
-        if os.environ.get("AKIRA_NO_LLAMA_AUTOSTART", "").strip().lower() in ("1", "true", "yes"):
-            auto_start = False
-        else:
-            auto_start = (hw is None) or os.environ.get("AKIRA_AUTO_START_LOCAL_SERVER", "").strip().lower() in ("1", "true", "yes")
+    """Hardware capability and runtime serving status together (8B auto-start permanently disabled)."""
+    auto_start = False
 
     report = capability(hw)
     runtime = runtime_verified(hw=hw or report.hardware, auto_start=auto_start)

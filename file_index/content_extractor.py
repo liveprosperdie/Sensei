@@ -112,87 +112,96 @@ class ContentExtractionWorker:
         conn = get_connection(self.db_path)
 
         while not self._stop_event.is_set():
-            # Check tier eligibility: only Standard and Pro tiers extract content
+            # Pause background content extraction while in LIGHT load mode
             try:
-                import tiers
-                allowed, _ = tiers.content_search_allowed()
-                if not allowed:
-                    # Sleep and re-check periodically
-                    time.sleep(10.0)
+                from . import is_indexing_paused
+                if is_indexing_paused():
+                    time.sleep(0.5)
                     continue
             except Exception:
                 pass
 
-            # Fetch small batch of pending files
-            with _db_lock:
-                cursor = conn.cursor()
-                cursor.execute("""
-                SELECT cp.file_id, f.folder_id, f.name
-                FROM content_progress cp
-                JOIN files f ON cp.file_id = f.id
-                WHERE cp.status = 'pending'
-                LIMIT 10;
-                """)
-                batch = cursor.fetchall()
-
-            if not batch:
-                # Idle: check if weekly VACUUM is due (7+ days), then sleep
+            processed = self.process_pending_batch(conn, limit=10)
+            if processed == 0:
                 try:
                     maybe_vacuum_database(conn)
                 except Exception:
                     pass
                 time.sleep(5.0)
-                continue
 
-            for file_id, folder_id, name in batch:
-                if self._stop_event.is_set():
+    def process_pending_batch(self, conn: Optional[sqlite3.Connection] = None, limit: int = 10) -> int:
+        """Process up to `limit` pending documents once (pauses mid-batch if LIGHT mode activates)."""
+        if conn is None:
+            conn = get_connection(self.db_path)
+
+        with _db_lock:
+            cursor = conn.cursor()
+            cursor.execute("""
+            SELECT cp.file_id, f.folder_id, f.name
+            FROM content_progress cp
+            JOIN files f ON cp.file_id = f.id
+            WHERE cp.status = 'pending'
+            LIMIT ?;
+            """, (int(limit),))
+            batch = cursor.fetchall()
+
+        if not batch:
+            return 0
+
+        count = 0
+        for file_id, folder_id, name in batch:
+            if self._stop_event.is_set():
+                break
+            try:
+                from . import is_indexing_paused
+                if is_indexing_paused():
                     break
+            except Exception:
+                pass
 
-                folder_path = reconstruct_folder_path(conn, folder_id)
-                full_path = os.path.join(folder_path, name)
+            folder_path = reconstruct_folder_path(conn, folder_id)
+            full_path = os.path.join(folder_path, name)
 
-                extracted_text = extract_text_from_file(full_path)
-                now = int(time.time())
+            extracted_text = extract_text_from_file(full_path)
+            now = int(time.time())
 
-                with _db_lock:
-                    with conn:
-                        cur = conn.cursor()
-                        cur.execute("DELETE FROM content_chunks WHERE file_id = ?;", (file_id,))
-                        try:
-                            cur.execute("DELETE FROM content_fts WHERE rowid = ?;", (file_id,))
-                        except sqlite3.OperationalError:
-                            pass
+            with _db_lock:
+                with conn:
+                    cur = conn.cursor()
+                    cur.execute("DELETE FROM content_chunks WHERE file_id = ?;", (file_id,))
+                    try:
+                        cur.execute("DELETE FROM content_fts WHERE rowid = ?;", (file_id,))
+                    except sqlite3.OperationalError:
+                        pass
 
-                        if extracted_text and extracted_text.strip():
-                            # Chunk into segments, compress with zlib
-                            chunks = [
-                                extracted_text[i:i + CHUNK_SIZE]
-                                for i in range(0, len(extracted_text), CHUNK_SIZE)
-                            ]
-                            for idx, chunk in enumerate(chunks):
-                                compressed = zlib.compress(chunk.encode("utf-8"))
-                                cur.execute("""
-                                INSERT INTO content_chunks (file_id, chunk_index, compressed_text)
-                                VALUES (?, ?, ?);
-                                """, (file_id, idx, compressed))
-
-                            # Insert decompressed text into contentless FTS5 index
+                    if extracted_text and extracted_text.strip():
+                        chunks = [
+                            extracted_text[i:i + CHUNK_SIZE]
+                            for i in range(0, len(extracted_text), CHUNK_SIZE)
+                        ]
+                        for idx, chunk in enumerate(chunks):
+                            compressed = zlib.compress(chunk.encode("utf-8"))
                             cur.execute("""
-                            INSERT INTO content_fts (rowid, text)
-                            VALUES (?, ?);
-                            """, (file_id, extracted_text))
+                            INSERT INTO content_chunks (file_id, chunk_index, compressed_text)
+                            VALUES (?, ?, ?);
+                            """, (file_id, idx, compressed))
 
-                            cur.execute("""
-                            UPDATE content_progress
-                            SET status = 'indexed', last_indexed = ?, error = NULL
-                            WHERE file_id = ?;
-                            """, (now, file_id))
-                        else:
-                            cur.execute("""
-                            UPDATE content_progress
-                            SET status = 'unsupported', last_indexed = ?, error = 'No extractable text'
-                            WHERE file_id = ?;
-                            """, (now, file_id))
+                        cur.execute("""
+                        INSERT INTO content_fts (rowid, text)
+                        VALUES (?, ?);
+                        """, (file_id, extracted_text))
 
-                # Yield briefly between files to keep system responsive
-                time.sleep(0.05)
+                        cur.execute("""
+                        UPDATE content_progress
+                        SET status = 'indexed', last_indexed = ?, error = NULL
+                        WHERE file_id = ?;
+                        """, (now, file_id))
+                    else:
+                        cur.execute("""
+                        UPDATE content_progress
+                        SET status = 'unsupported', last_indexed = ?, error = 'No extractable text'
+                        WHERE file_id = ?;
+                        """, (now, file_id))
+            count += 1
+            time.sleep(0.02)
+        return count

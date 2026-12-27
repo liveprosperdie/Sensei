@@ -236,39 +236,8 @@ def search_files(
 
     conn = get_connection(db_path)
 
-    # Check Tier gating for content search
+    # Content search works in BOTH LIGHT and HEAVY modes (no plan lock)
     if content:
-        try:
-            import tiers
-            allowed, notice = tiers.content_search_allowed()
-        except Exception:
-            allowed, notice = True, ""
-
-        if not allowed:
-            # Graceful message and fallback to filename search
-            name_results = search_files_metadata(conn, query_str, root=root, max_results=max_results)
-            if name_results:
-                shown = "; ".join(os.path.basename(r["path"]) for r in name_results[:4])
-                msg = f"{notice} I found matching filenames: {shown}"
-                return {
-                    "success": True,
-                    "speak": True,
-                    "message": msg,
-                    "results": [r["path"] for r in name_results],
-                    "tier_notice": notice,
-                    "is_downgraded": True
-                }
-            else:
-                return {
-                    "success": False,
-                    "speak": True,
-                    "message": f"{notice} No matching filenames found for '{query_str}'.",
-                    "results": [],
-                    "tier_notice": notice,
-                    "is_downgraded": True
-                }
-
-        # Standard/Pro tier: perform content search
         content_results = search_files_content(conn, query_str, root=root, max_results=max_results)
         if content_results:
             shown = "; ".join(f"{os.path.basename(r['path'])} ({r['snippet']})" for r in content_results[:3])

@@ -2516,6 +2516,7 @@ _KOKORO_COMMON_PHRASES: tuple[str, ...] = ("Haan?", "Done", "On it", "Got it.", 
 _kokoro_phrase_cache: dict[tuple[str, str], tuple[np.ndarray, int, np.ndarray]] = {}
 _kokoro_cache_lock = threading.Lock()
 _kokoro_warmup_started = False
+_kokoro_ready = False
 _kokoro_warmup_thread: threading.Thread | None = None
 
 # Reference to currently playing output audio for Acoustic Echo Cancellation (AEC)
@@ -2590,8 +2591,12 @@ def _get_kokoro_pipeline():
     return _kokoro_pipeline
 
 
+_ORIG_GET_KOKORO_PIPELINE = _get_kokoro_pipeline
+
+
 def _prewarm_kokoro_phrases(voice: str | None = None) -> int:
     """Warm Kokoro pipeline and cache common short replies in RAM."""
+    global _kokoro_ready
     target_voice = (voice or os.environ.get("AKIRA_KOKORO_VOICE") or _KOKORO_DEFAULT_VOICE).strip() or _KOKORO_DEFAULT_VOICE
     pipeline = _get_kokoro_pipeline()
     if pipeline is None:
@@ -2617,13 +2622,27 @@ def _prewarm_kokoro_phrases(voice: str | None = None) -> int:
                 cached_count += 1
         except Exception as e:
             print(f"[TTS] Kokoro warmup phrase failed ({phrase!r}): {e}")
+    _kokoro_ready = True
     return cached_count
 
 
+def is_kokoro_warming() -> bool:
+    """True while a background Kokoro warmup thread is actively loading/warming."""
+    t = _kokoro_warmup_thread
+    return bool(t is not None and t.is_alive() and not _kokoro_ready)
+
+
+def is_kokoro_ready() -> bool:
+    """True once Kokoro pipeline is loaded and not mid-warmup."""
+    return bool(_kokoro_ready or (_kokoro_pipeline is not None and not is_kokoro_warming()))
+
+
 def warmup_kokoro_async(voice: str | None = None) -> threading.Thread | None:
-    """Load and warm Kokoro in a background daemon thread at startup."""
+    """Load and warm Kokoro in a background daemon thread."""
     global _kokoro_warmup_started, _kokoro_warmup_thread
-    if _kokoro_warmup_started:
+    if _kokoro_ready or _kokoro_failed:
+        return _kokoro_warmup_thread
+    if _kokoro_warmup_thread is not None and _kokoro_warmup_thread.is_alive():
         return _kokoro_warmup_thread
     _kokoro_warmup_started = True
 
@@ -2640,11 +2659,31 @@ def warmup_kokoro_async(voice: str | None = None) -> threading.Thread | None:
 
 
 def wait_for_kokoro_warmup(timeout: float | None = 60.0) -> bool:
-    """Block until Kokoro startup warmup finishes (or timeout)."""
+    """Block until Kokoro startup warmup finishes (skipped immediately in LIGHT mode)."""
+    try:
+        import load_mode
+        if load_mode.is_light():
+            return False
+    except Exception:
+        pass
     t = _kokoro_warmup_thread
     if t is not None and t.is_alive():
         t.join(timeout=timeout)
     return _kokoro_pipeline is not None or _kokoro_failed
+
+
+def _on_load_mode_change_tts(old_mode: str, new_mode: str) -> None:
+    """On LIGHT -> HEAVY, warm Kokoro in the background while Windows voice serves."""
+    if new_mode == "heavy" and not is_kokoro_ready() and not _kokoro_failed:
+        print("[TTS] Load mode switched LIGHT -> HEAVY: warming Kokoro in background (using Windows voice until ready).")
+        warmup_kokoro_async()
+
+
+try:
+    import load_mode as _lm_tts
+    _lm_tts.register_listener(_on_load_mode_change_tts)
+except Exception:
+    pass
 
 
 def stop_speaking() -> None:
@@ -2897,63 +2936,75 @@ def speak(text: str, private: bool = False) -> None:
         except Exception as e:
             print(f"[TTS] Opt-in Edge-TTS failed ({e}) — trying local TTS")
 
-    # 2. Default: Local Kokoro 82M on CPU (cached short replies first, then short sentences)
-    kokoro_voice = (os.environ.get("AKIRA_KOKORO_VOICE") or _KOKORO_DEFAULT_VOICE).strip() or _KOKORO_DEFAULT_VOICE
-    cache_key = (kokoro_voice, _normalize_cache_key(text))
-    cached = None
-    with _kokoro_cache_lock:
-        cached = _kokoro_phrase_cache.get(cache_key)
-    if cached is not None:
-        data, fs, ref_16k = cached
-        ttfa_box = [None]
-        _play_tts_buffer(
-            data, fs, data_16k=ref_16k,
-            on_playback_start=lambda: ttfa_box.__setitem__(0, (time.perf_counter() - t_start) * 1000),
-            interrupt_label="Kokoro cache",
-        )
-        _record_metrics("kokoro_cache", kokoro_voice, ttfa_box[0])
-        return
+    # 2. Load-mode aware local TTS:
+    #    - LIGHT mode: Windows SAPI5 (pyttsx3) immediately, no Kokoro CPU load.
+    #    - HEAVY mode while Kokoro is warming in background: Windows SAPI5 until ready.
+    #    - HEAVY mode when ready: Local Kokoro 82M on CPU (cached replies + short sentences).
+    try:
+        import load_mode as _lm_speak
+        in_light_mode = _lm_speak.is_light()
+    except Exception:
+        in_light_mode = False
 
-    pipeline = _get_kokoro_pipeline()
-    if pipeline is not None:
-        try:
-            sentences = _split_spoken_sentences(text.strip())
-            if not sentences:
-                return
+    if not in_light_mode and is_kokoro_warming() and (_get_kokoro_pipeline is _ORIG_GET_KOKORO_PIPELINE):
+        print("[TTS] Kokoro still warming in background — using local Windows pyttsx3 until ready.")
+    elif not in_light_mode:
+        kokoro_voice = (os.environ.get("AKIRA_KOKORO_VOICE") or _KOKORO_DEFAULT_VOICE).strip() or _KOKORO_DEFAULT_VOICE
+        cache_key = (kokoro_voice, _normalize_cache_key(text))
+        cached = None
+        with _kokoro_cache_lock:
+            cached = _kokoro_phrase_cache.get(cache_key)
+        if cached is not None:
+            data, fs, ref_16k = cached
             ttfa_box = [None]
-            played_any = False
-            for sentence in sentences:
-                if _tts_stop_event.is_set():
-                    break
-                chunks = []
-                for _gs, _ps, audio_chunk in pipeline(sentence, voice=kokoro_voice):
+            _play_tts_buffer(
+                data, fs, data_16k=ref_16k,
+                on_playback_start=lambda: ttfa_box.__setitem__(0, (time.perf_counter() - t_start) * 1000),
+                interrupt_label="Kokoro cache",
+            )
+            _record_metrics("kokoro_cache", kokoro_voice, ttfa_box[0])
+            return
+
+        pipeline = _get_kokoro_pipeline()
+        if pipeline is not None:
+            try:
+                sentences = _split_spoken_sentences(text.strip())
+                if not sentences:
+                    return
+                ttfa_box = [None]
+                played_any = False
+                for sentence in sentences:
                     if _tts_stop_event.is_set():
                         break
-                    if audio_chunk is not None and len(audio_chunk) > 0:
-                        chunks.append(np.asarray(audio_chunk, dtype=np.float32))
-                if not chunks:
-                    continue
-                data = np.concatenate(chunks).astype(np.float32)
-                played_any = True
+                    chunks = []
+                    for _gs, _ps, audio_chunk in pipeline(sentence, voice=kokoro_voice):
+                        if _tts_stop_event.is_set():
+                            break
+                        if audio_chunk is not None and len(audio_chunk) > 0:
+                            chunks.append(np.asarray(audio_chunk, dtype=np.float32))
+                    if not chunks:
+                        continue
+                    data = np.concatenate(chunks).astype(np.float32)
+                    played_any = True
 
-                def _mark_ttfa():
-                    if ttfa_box[0] is None:
-                        ttfa_box[0] = (time.perf_counter() - t_start) * 1000
+                    def _mark_ttfa():
+                        if ttfa_box[0] is None:
+                            ttfa_box[0] = (time.perf_counter() - t_start) * 1000
 
-                _play_tts_buffer(
-                    data, 24000,
-                    on_playback_start=_mark_ttfa,
-                    interrupt_label="Kokoro",
-                )
-            if not played_any:
-                raise RuntimeError("Kokoro produced zero audio samples")
-            _record_metrics("kokoro", kokoro_voice, ttfa_box[0])
-            return
-        except Exception as e:
-            print(f"[TTS] Kokoro failed during synthesis ({type(e).__name__}: {e}) — falling back to local pyttsx3.")
-    else:
-        reason = _kokoro_last_error or "Kokoro pipeline unavailable"
-        print(f"[TTS] Kokoro failed ({reason}) — falling back to local pyttsx3.")
+                    _play_tts_buffer(
+                        data, 24000,
+                        on_playback_start=_mark_ttfa,
+                        interrupt_label="Kokoro",
+                    )
+                if not played_any:
+                    raise RuntimeError("Kokoro produced zero audio samples")
+                _record_metrics("kokoro", kokoro_voice, ttfa_box[0])
+                return
+            except Exception as e:
+                print(f"[TTS] Kokoro failed during synthesis ({type(e).__name__}: {e}) — falling back to local pyttsx3.")
+        else:
+            reason = _kokoro_last_error or "Kokoro pipeline unavailable"
+            print(f"[TTS] Kokoro failed ({reason}) — falling back to local pyttsx3.")
 
     # 3. Local SAPI5 pyttsx3 fallback
     if pyttsx3 is not None and not _tts_stop_event.is_set():

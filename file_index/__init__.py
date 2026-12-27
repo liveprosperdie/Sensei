@@ -25,6 +25,7 @@ from .db import (
 from .scanner import (
     initial_scan,
     scan_directory_tree,
+    rescan_changed_files,
     export_directory_map,
     export_drives_map_to_downloads,
     load_drive_map,
@@ -37,7 +38,78 @@ from .search import search_files as _search_files
 _active_db_path: Optional[str] = None
 _active_watcher: Optional[IndexWatcher] = None
 _active_extractor: Optional[ContentExtractionWorker] = None
+_active_roots: Optional[list[str]] = None
+_manual_pause: Optional[bool] = None
+_rescan_lock = threading.Lock()
 _init_lock = threading.Lock()
+
+
+def is_indexing_paused() -> bool:
+    """True when background indexing is paused (manual pause or LIGHT load mode).
+
+    Read-only searches via search_files() remain active even while paused.
+    """
+    if _manual_pause is not None:
+        return _manual_pause
+    try:
+        import load_mode
+        return load_mode.is_light()
+    except Exception:
+        return False
+
+
+def set_indexing_paused(paused: Optional[bool]) -> bool:
+    """Explicitly pause (True), unpause (False), or follow load_mode (None)."""
+    global _manual_pause
+    was_paused = is_indexing_paused()
+    _manual_pause = paused
+    now_paused = is_indexing_paused()
+    if was_paused and not now_paused:
+        rescan_after_resume(background=True)
+    return now_paused
+
+
+def rescan_after_resume(
+    db_path: Optional[str] = None,
+    roots: Optional[list[str]] = None,
+    background: bool = True,
+) -> Optional[dict[str, Any]]:
+    """Rescan watched folders for files created/modified/deleted while indexing was paused."""
+    target_db = db_path or _active_db_path
+    if not target_db or not os.path.exists(target_db):
+        return None
+    target_roots = roots if roots is not None else (_active_roots or (list(_active_watcher.roots) if _active_watcher and _active_watcher.roots else None))
+
+    def _run() -> dict[str, Any]:
+        with _rescan_lock:
+            stats = rescan_changed_files(
+                target_db,
+                roots=target_roots,
+                pause_check_fn=is_indexing_paused,
+            )
+            print(f"[file_index] Post-pause rescan finished: {stats}")
+            return stats
+
+    if background:
+        threading.Thread(target=_run, daemon=True, name="AkiraIndexResumeRescan").start()
+        return None
+    return _run()
+
+
+def _on_load_mode_change_index(old_mode: str, new_mode: str) -> None:
+    if new_mode == "light":
+        print("[file_index] Load mode LIGHT: pausing background indexing (searches still work).")
+    elif new_mode == "heavy":
+        print("[file_index] Load mode HEAVY: resuming background indexing and rescanning changed files.")
+        if _active_watcher is not None or _active_roots is not None:
+            rescan_after_resume(background=True)
+
+
+try:
+    import load_mode as _lm_idx
+    _lm_idx.register_listener(_on_load_mode_change_index)
+except Exception:
+    pass
 
 
 def get_active_db_path() -> Optional[str]:
@@ -91,6 +163,8 @@ def init_file_index(
         has_completed = cursor.fetchone()
 
         def _startup_worker():
+            while is_indexing_paused():
+                time.sleep(0.5)
             if not has_completed:
                 print("[file_index] Performing one-time initial disk scan...")
                 initial_scan(resolved_path)

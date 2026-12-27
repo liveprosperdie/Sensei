@@ -22,7 +22,7 @@ import tempfile
 import unittest
 from unittest.mock import patch, MagicMock
 
-import tiers
+import load_mode
 import file_index
 from file_index.config import (
     IndexScopeConfig,
@@ -154,35 +154,68 @@ class TestFileIndex(unittest.TestCase):
         self.assertIsNone(cur.fetchone(), "Deleted file must be removed from SQLite")
 
     # ──────────────────────────────────────────────────────────────────────────
-    # 3. Tier Gating: Free vs Standard/Pro
+    # 3. Load Mode: LIGHT pauses indexing (searches still work); HEAVY rescans
     # ──────────────────────────────────────────────────────────────────────────
-    def test_tier_gating_free_vs_standard(self):
-        """Free tier content search returns explanation and fallback; Standard/Pro allowed."""
-        # 1. Free tier rejection
-        allowed, msg = tiers.content_search_allowed("free")
-        self.assertFalse(allowed)
-        self.assertIn("Standard and Pro", msg)
+    def test_light_mode_pauses_indexing_searches_work_and_resume_rescans(self):
+        """LIGHT mode pauses extraction while searches still work; HEAVY resume rescans changes."""
+        from file_index.content_extractor import ContentExtractionWorker
+        from file_index.scanner import rescan_changed_files
 
-        # 2. Standard & Pro allowance
-        allowed_std, _ = tiers.content_search_allowed("standard")
-        self.assertTrue(allowed_std)
-        allowed_pro, _ = tiers.content_search_allowed("pro")
-        self.assertTrue(allowed_pro)
-
-        # 3. Graceful downgrade in search_files
-        test_file = os.path.join(self.test_dir, "report.txt")
-        with open(test_file, "w", encoding="utf-8") as f:
-            f.write("Secret budget metrics")
+        docs_root = os.path.join(self.test_dir, "watched_docs")
+        os.makedirs(docs_root, exist_ok=True)
+        existing_doc = os.path.join(docs_root, "report.txt")
+        deleted_doc = os.path.join(docs_root, "old_remove.txt")
+        with open(existing_doc, "w", encoding="utf-8") as f:
+            f.write("Initial indexed metrics alpha_token")
+        with open(deleted_doc, "w", encoding="utf-8") as f:
+            f.write("To be deleted while paused")
 
         scope = IndexScopeConfig()
-        scan_directory_tree(self.conn, self.test_dir, scope=scope)
+        with patch.dict(os.environ, {"AKIRA_LOAD_MODE": "heavy"}):
+            scan_directory_tree(self.conn, docs_root, scope=scope)
+            worker = ContentExtractionWorker(self.db_path)
+            self.assertGreaterEqual(worker.process_pending_batch(self.conn), 1)
 
-        with patch("tiers.plan_for", return_value="free"):
-            res = search_files(self.db_path, "report", content=True)
-            self.assertTrue(res["success"])
-            self.assertTrue(res.get("is_downgraded"))
-            self.assertIn("Standard and Pro", res["message"])
-            self.assertTrue(len(res["results"]) > 0)
+        # Enter LIGHT mode: indexing is paused, but content & filename searches STILL work!
+        with patch.dict(os.environ, {"AKIRA_LOAD_MODE": "light"}):
+            self.assertTrue(file_index.is_indexing_paused())
+            res_light = search_files(self.db_path, "alpha_token", root=docs_root, content=True)
+            self.assertTrue(res_light["success"])
+            self.assertFalse(res_light.get("is_downgraded", False))
+            self.assertTrue(any("report.txt" in p for p in res_light["results"]))
+
+            # Mutate files on disk while paused in LIGHT mode
+            added_doc = os.path.join(docs_root, "added_while_paused.txt")
+            with open(added_doc, "w", encoding="utf-8") as f:
+                f.write("Freshly added beta_token while paused")
+            time.sleep(0.02)
+            with open(existing_doc, "w", encoding="utf-8") as f:
+                f.write("Updated gamma_token after modification while paused")
+            os.utime(existing_doc, (time.time() + 5, time.time() + 5))
+            os.remove(deleted_doc)
+
+            # Background worker refuses to process while in LIGHT mode
+            self.assertEqual(worker.process_pending_batch(self.conn), 0)
+
+        # Resume HEAVY mode -> rescan reconciles added, modified, and deleted files
+        with patch.dict(os.environ, {"AKIRA_LOAD_MODE": "heavy"}):
+            self.assertFalse(file_index.is_indexing_paused())
+            stats = rescan_changed_files(self.db_path, roots=[docs_root], scope_config=scope)
+            self.assertEqual(stats["added"], 1)
+            self.assertEqual(stats["updated"], 1)
+            self.assertEqual(stats["deleted"], 1)
+
+            worker.process_pending_batch(self.conn)
+            res_added = search_files(self.db_path, "beta_token", content=True)
+            self.assertTrue(res_added["success"])
+            self.assertTrue(any("added_while_paused.txt" in p for p in res_added["results"]))
+
+            res_updated = search_files(self.db_path, "gamma_token", content=True)
+            self.assertTrue(res_updated["success"])
+            self.assertTrue(any("report.txt" in p for p in res_updated["results"]))
+
+            res_deleted = search_files(self.db_path, "old_remove", content=False)
+            self.assertFalse(res_deleted["success"])
 
     # ──────────────────────────────────────────────────────────────────────────
     # 4. Content Extraction: 50KB Cap, Compression Round-trip, FTS5 Search
@@ -261,11 +294,17 @@ class TestFileIndex(unittest.TestCase):
 
         save_index_location(missing_db, serial="BADSERIAL")
 
-        # init_file_index should call prompt_callback; mock initial_scan to avoid scanning live system drives
-        with patch("file_index.initial_scan") as mock_scan:
+        # init_file_index should call prompt_callback; mock background drive/watcher threads in unit test
+        with patch.dict(os.environ, {"AKIRA_LOAD_MODE": "heavy"}), \
+             patch("file_index.initial_scan"), \
+             patch("file_index.export_drives_map_to_downloads"), \
+             patch("file_index.IndexWatcher") as mock_w, \
+             patch("file_index.ContentExtractionWorker") as mock_ce:
             final_path = file_index.init_file_index(background=False, prompt_callback=prompt_mock)
             self.assertTrue(prompt_mock.called)
             self.assertEqual(final_path, self.db_path)
+            file_index._active_watcher = None
+            file_index._active_extractor = None
 
     # ──────────────────────────────────────────────────────────────────────────
     # 7. manage_index_scope Voice Action

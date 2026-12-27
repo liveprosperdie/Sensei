@@ -346,9 +346,11 @@ def startup_voice(
         vad_thread = threading.Thread(target=_vad_listener, daemon=True)
         vad_thread.start()
 
-    # Load and warm Kokoro TTS in the background without blocking startup
+    # Load and warm Kokoro TTS in the background only in HEAVY mode (LIGHT uses Windows voice)
     try:
-        claude_handler.warmup_kokoro_async()
+        import load_mode
+        if load_mode.is_heavy():
+            claude_handler.warmup_kokoro_async()
     except Exception as e:
         print(f"[TTS] background warmup skipped: {e}")
 
@@ -2107,9 +2109,13 @@ def _process_command(text: str, inject_context: bool = False) -> bool:
 if __name__ == "__main__":
     _init_avatar()
     try:
+        import load_mode
         startup_info = startup_voice(calibrate_duration_s=4.0, download_oww_models=True, start_vad_thread=True)
-        print("[TTS] Waiting for Kokoro warmup before listening...")
-        claude_handler.wait_for_kokoro_warmup(timeout=60.0)
+        if load_mode.is_heavy():
+            print("[TTS] Waiting for Kokoro warmup before listening...")
+            claude_handler.wait_for_kokoro_warmup(timeout=60.0)
+        else:
+            print("[TTS] Load mode LIGHT: using Windows voice immediately (skipping Kokoro warmup).")
     except Exception as _boot_err:
         print(f"[voice] Startup failed: {_boot_err}")
         _cleanup_avatar()
@@ -2135,9 +2141,14 @@ if __name__ == "__main__":
         try:
             current_time = time.time()
 
-            # Periodically check if the default microphone changed; recalibrate room if so
+            # Periodically evaluate load mode & check if default microphone changed
             if (current_time - _last_mic_check) >= 2.0:
                 _last_mic_check = current_time
+                try:
+                    import load_mode
+                    load_mode.current_mode()
+                except Exception:
+                    pass
                 cur_sig = audio_pipeline.get_input_device_signature(mic)
                 if noise_floor_tracker.check_mic_changed(cur_sig):
                     print("[voice] Microphone changed — recalibrating room noise floor...")

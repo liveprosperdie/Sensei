@@ -162,10 +162,14 @@ def run_tts_mode(text: str = "Akira local voice check active.", private: bool = 
 
 
 def run_loop_mode(rounds: int = 1, calibrate_s: float = 4.0) -> int:
+    import load_mode
     _check_stt_prereqs()
     _require_mic_or_exit(need_wake=True, calibrate_s=calibrate_s)
-    print("[TTS] Waiting for Kokoro warmup before listening...")
-    claude_handler.wait_for_kokoro_warmup(timeout=60.0)
+    if load_mode.is_heavy():
+        print("[TTS] Waiting for Kokoro warmup before listening...")
+        claude_handler.wait_for_kokoro_warmup(timeout=60.0)
+    else:
+        print("[TTS] Load mode LIGHT: skipping Kokoro warmup (using Windows voice).")
     nf = akira.noise_floor_tracker
 
     completed = 0

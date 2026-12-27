@@ -145,6 +145,7 @@ def test_tts_prefers_kokoro_cpu_falls_back_to_pyttsx3_and_keeps_edge_off(monkeyp
     import claude_handler
 
     monkeypatch.delenv("AKIRA_TTS_CLOUD", raising=False)
+    monkeypatch.setenv("AKIRA_LOAD_MODE", "heavy")
 
     # 1. Kokoro succeeds on CPU when available
     fake_pipe = MagicMock(return_value=[("gs", "ps", np.zeros(1200, dtype=np.float32))])
@@ -177,6 +178,7 @@ def test_tts_private_never_calls_edge_even_when_cloud_enabled(monkeypatch):
     import claude_handler
 
     monkeypatch.setenv("AKIRA_TTS_CLOUD", "1")
+    monkeypatch.setenv("AKIRA_LOAD_MODE", "heavy")
     fake_pipe = MagicMock(return_value=[("gs", "ps", np.zeros(800, dtype=np.float32))])
     with patch.object(claude_handler, "_get_kokoro_pipeline", return_value=fake_pipe), \
          patch.object(claude_handler, "_play_tts_buffer"), \
@@ -262,11 +264,12 @@ def test_shared_dangerous_actions_union_between_voice_and_text():
         assert guard_rules.is_dangerous_step({"action": act, "parameter": "x"}) is True
 
 
-def test_wait_for_kokoro_warmup_waits_for_thread():
+def test_wait_for_kokoro_warmup_waits_for_thread(monkeypatch):
     import threading
     import time
     import claude_handler
 
+    monkeypatch.setenv("AKIRA_LOAD_MODE", "heavy")
     done = []
 
     def slow_warm():
@@ -294,6 +297,7 @@ def test_voice_check_tts_mode_offline(monkeypatch):
     import voice_check
 
     monkeypatch.delenv("AKIRA_TTS_CLOUD", raising=False)
+    monkeypatch.setenv("AKIRA_LOAD_MODE", "heavy")
     fake_pipe = MagicMock(return_value=[("gs", "ps", np.zeros(800, dtype=np.float32))])
     with patch.object(claude_handler, "_get_kokoro_pipeline", return_value=fake_pipe), \
          patch.object(claude_handler, "_play_tts_buffer"):
