@@ -12,58 +12,27 @@ if sys.platform == "win32":
 load_dotenv()
 
 import types
+import guard_rules
 
-# Gating rules definition for pure text mode (no microphone/PyAudio/PyQt6 required)
-DANGEROUS_ACTIONS = frozenset({
-    "delete_files", "shutdown_pc", "restart_pc", "restart",
-    "kill_process", "empty_recycle_bin", "uninstall_application",
-    "restore_files", "set_volume",
-})
-RISKY_SHOPPING_PARAMS = frozenset({
-    "proceed to checkout", "checkout", "place order",
-    "confirm address", "select address", "confirm delivery address", "deliver here",
-})
-RISKY_GITHUB_PARAMS = frozenset({
-    "create pull request", "merge pull request",
-    "close issue", "close pull request",
-    "delete branch", "delete repo", "delete repository",
-    "push", "force push",
-})
-RISKY_VSCODE_PARAMS = frozenset({"write file", "edit file"})
-RISKY_CALENDAR_PARAMS = frozenset({"delete"})
-RISKY_WORKSPACE_PARAMS = frozenset({"delete"})
-
-def _is_dangerous_step(step: dict) -> bool:
-    """True if this action step must be confirmation-gated by the safety net."""
-    action = step.get("action")
-    if action in DANGEROUS_ACTIONS:
-        return True
-    param = (step.get("parameter") or "").split("|")[0].strip().lower().replace("_", " ")
-    if action in ("amazon_control", "flipkart_control"):
-        return param in RISKY_SHOPPING_PARAMS
-    if action == "github_control":
-        return param in RISKY_GITHUB_PARAMS
-    if action == "vscode_control":
-        return param in RISKY_VSCODE_PARAMS
-    if action == "calendar_control":
-        return param in RISKY_CALENDAR_PARAMS
-    if action in ("slides_control", "docs_control", "sheets_control"):
-        return param in RISKY_WORKSPACE_PARAMS
-    if action == "office_control":
-        try:
-            import office_control
-            return office_control.is_risky_parameter(step.get("parameter"))
-        except Exception:
-            return True
-    return False
+# Shared gating rules from guard_rules (single source of truth for voice & text mode)
+DANGEROUS_ACTIONS = guard_rules.DANGEROUS_ACTIONS
+RISKY_SHOPPING_PARAMS = guard_rules.RISKY_SHOPPING_PARAMS
+RISKY_GITHUB_PARAMS = guard_rules.RISKY_GITHUB_PARAMS
+RISKY_VSCODE_PARAMS = guard_rules.RISKY_VSCODE_PARAMS
+RISKY_CALENDAR_PARAMS = guard_rules.RISKY_CALENDAR_PARAMS
+RISKY_WORKSPACE_PARAMS = guard_rules.RISKY_WORKSPACE_PARAMS
+_is_dangerous_step = guard_rules.is_dangerous_step
 
 # Register in sys.modules["akira"] if akira is not loaded, so action_router & guard_rules find it
 if "akira" not in sys.modules:
     _akira_stub = types.ModuleType("akira")
     _akira_stub._is_dangerous_step = _is_dangerous_step
+    _akira_stub.DANGEROUS_ACTIONS = DANGEROUS_ACTIONS
     sys.modules["akira"] = _akira_stub
 
 try:
+    import akira as _akira_mod
+    import action_guard
     import claude_handler
     import llm_json
     import action_router
@@ -134,12 +103,23 @@ def main():
                     actions.extend(response_json.get("actions"))
 
                 print(f"📋 Actions Identified ({len(actions)}): {actions}")
-                
-                reply_spoken = response_json.get("response")
+                actions, sanitize_notes = action_guard.sanitize_actions(actions)
+                for sn in sanitize_notes:
+                    print(f"   [action_guard] {sn}")
+
+                envelope = dict(response_json, actions=actions)
+                envelope, gated_notes = _akira_mod.guard_action_envelope(envelope)
+                for gn in gated_notes:
+                    print(f"   [guard_envelope] {gn}")
+
+                reply_spoken = envelope.get("response") or response_json.get("response")
                 if reply_spoken:
                     print(f"🗣️ Akira: {reply_spoken}")
 
-                for act in actions:
+                safe_actions = envelope.get("actions") or []
+                pending_actions = envelope.get("pending_actions") or []
+
+                for act in safe_actions:
                     action_name = act.get("action")
                     try:
                         from gemini_head import ACTION_ALIASES
@@ -174,7 +154,6 @@ def main():
                         print(f"🚫 Action BLOCKED by Guard — not running.")
 
                     else:
-                        # FLAG: gated or dangerous step. Always ask user confirmation.
                         reasons_str = '; '.join(outcome.verdict.reasons) if outcome.verdict.reasons else "Guard flagged this action."
                         router_conf_msg = response_json.get("confirmation_message")
                         prompt_msg = router_conf_msg or f"Guard flagged: {reasons_str}"
@@ -191,6 +170,26 @@ def main():
                                 print(f"🚫 Guard blocked even after confirmation.")
                         else:
                             print("   Action cancelled.")
+
+                if pending_actions:
+                    prompt_msg = envelope.get("confirmation_message") or "Dangerous action requires confirmation."
+                    print(f"\n❓ Safety-Net Confirmation Required: {prompt_msg}")
+                    confirm_input = input("   Approve execution? [y/N]: ").strip().lower()
+                    if confirm_input in ("y", "yes"):
+                        for act in pending_actions:
+                            action_name = act.get("action")
+                            param = act.get("parameter")
+                            step_obj = {"action": action_name, "parameter": param}
+                            _exec = (lambda a, p: lambda: executor.execute(a, p))(action_name, param)
+                            confirm_outcome = action_router.run_guarded(step_obj, _exec, confirmed=True)
+                            if confirm_outcome.executed:
+                                print(f"✅ Executed confirmed '{action_name}'!")
+                                if confirm_outcome.result:
+                                    print(f"   Result: {confirm_outcome.result}")
+                            else:
+                                print(f"🚫 Guard blocked '{action_name}' even after confirmation.")
+                    else:
+                        print("   Pending action(s) cancelled.")
 
         except KeyboardInterrupt:
             print("\nExiting Akira CLI.")

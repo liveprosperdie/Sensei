@@ -422,87 +422,17 @@ vad_audio_buffer: list[np.ndarray] = []
 vad_rem_buffer = np.array([], dtype=np.int16)
 _vad_error_warned = False
 
-# Dangerous actions — safety net catches these if Claude forgets to gate them
-DANGEROUS_ACTIONS = frozenset({
-    "close_application", "shutdown", "restart", "hibernate",
-    "edit_file", "uninstall_application",
-    "write_file",  # overwrites file content — gated same as edit_file
-    "wipe_all_memory",  # deletes all logs and core profile — gated
-    "forget",  # deletes local memory notes — always confirmation-gated
-    # Tier 2 Windows system actions (cleanup + power). Pulled from
-    # system_control.TIER2_ACTIONS so the gate list cannot drift from the
-    # implementations — a new Tier 2 action is gated the moment it exists.
-    *system_control.TIER2_ACTIONS,
-    # NOTE: delete_files / move_files / organize_files / organize_folder /
-    # bulk_rename_files are NOT pre-gated here. They gate themselves in
-    # executor.py with a dry-run + spoken enumeration of the exact files
-    # (needs_confirmation plan) — stronger than a bare "are you sure?",
-    # and impossible to bypass since the gate lives with the implementation.
-})
+import guard_rules
 
-# Shopping sub-actions that must ALWAYS pause for confirmation, regardless of
-# what the LLM sets. Parameter-aware: "search"/"add to cart" stay free-flowing.
-RISKY_SHOPPING_PARAMS = frozenset({
-    "proceed to checkout", "checkout", "place order",
-    "confirm address", "select address", "confirm delivery address", "deliver here",
-})
-
-# GitHub sub-actions that change live repo state — always confirmation-gated.
-# delete repo carries the same severity as shutdown/delete_files.
-RISKY_GITHUB_PARAMS = frozenset({
-    "create pull request", "merge pull request",
-    "close issue", "close pull request",
-    "delete branch", "delete repo", "delete repository",
-    "push", "force push",
-})
-
-# VS Code sub-actions that can destroy existing file content — always gated.
-# open/create/read stay free-flowing (create refuses to clobber by design).
-RISKY_VSCODE_PARAMS = frozenset({
-    "write file", "edit file",
-})
-
-# Calendar sub-actions that destroy data — always gated. list/create/update/
-# free stay free-flowing (create and update are additive or reversible).
-RISKY_CALENDAR_PARAMS = frozenset({
-    "delete",
-})
-
-# Workspace file deletes (Drive trash via delete_item) — always gated IN CODE,
-# not just the prompt: the slides delete bug happened precisely because no
-# code-level gate or implementation existed behind the prompt's promise.
-# Gates all three dispatchers so a future docs/sheets delete can't ship ungated.
-RISKY_WORKSPACE_PARAMS = frozenset({
-    "delete",
-})
-
-# Office risk lives in office_control.is_risky_parameter() rather than a list
-# mirrored here: it must resolve spoken aliases ("remove slide" -> delete
-# slide) before checking, and only office_control owns that alias table.
-
-
-def _is_dangerous_step(step: dict) -> bool:
-    """True if this action step must be confirmation-gated by the safety net."""
-    if step.get("action") in DANGEROUS_ACTIONS:
-        return True
-    param = (step.get("parameter") or "").split("|")[0].strip().lower().replace("_", " ")
-    if step.get("action") in ("amazon_control", "flipkart_control"):
-        return param in RISKY_SHOPPING_PARAMS
-    if step.get("action") == "github_control":
-        return param in RISKY_GITHUB_PARAMS
-    if step.get("action") == "vscode_control":
-        return param in RISKY_VSCODE_PARAMS
-    if step.get("action") == "calendar_control":
-        return param in RISKY_CALENDAR_PARAMS
-    if step.get("action") in ("slides_control", "docs_control", "sheets_control"):
-        return param in RISKY_WORKSPACE_PARAMS
-    if step.get("action") == "office_control":
-        # Delegated because office_control's parameter is "app|sub|args" (the
-        # sub-action is field 1, not 0) AND the sub-action may be an alias:
-        # "remove slide" and "close document" must gate exactly like
-        # "delete slide" and "close". office_control resolves both.
-        return office_control.is_risky_parameter(step.get("parameter"))
-    return False
+# Dangerous actions & step classifier — imported from guard_rules (single source of truth
+# shared with text_mode.py).
+DANGEROUS_ACTIONS = guard_rules.DANGEROUS_ACTIONS | frozenset(system_control.TIER2_ACTIONS)
+RISKY_SHOPPING_PARAMS = guard_rules.RISKY_SHOPPING_PARAMS
+RISKY_GITHUB_PARAMS = guard_rules.RISKY_GITHUB_PARAMS
+RISKY_VSCODE_PARAMS = guard_rules.RISKY_VSCODE_PARAMS
+RISKY_CALENDAR_PARAMS = guard_rules.RISKY_CALENDAR_PARAMS
+RISKY_WORKSPACE_PARAMS = guard_rules.RISKY_WORKSPACE_PARAMS
+_is_dangerous_step = guard_rules.is_dangerous_step
 
 
 # ── Deliberation tier ────────────────────────────────────────────────────────
@@ -2178,6 +2108,8 @@ if __name__ == "__main__":
     _init_avatar()
     try:
         startup_info = startup_voice(calibrate_duration_s=4.0, download_oww_models=True, start_vad_thread=True)
+        print("[TTS] Waiting for Kokoro warmup before listening...")
+        claude_handler.wait_for_kokoro_warmup(timeout=60.0)
     except Exception as _boot_err:
         print(f"[voice] Startup failed: {_boot_err}")
         _cleanup_avatar()

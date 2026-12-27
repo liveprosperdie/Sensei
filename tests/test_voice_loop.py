@@ -232,11 +232,14 @@ def test_transcribe_command_no_local_fallback_on_groq_error(monkeypatch):
     import akira
 
     monkeypatch.setenv("SPEECH_API_KEY", "dummy-key")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY_2", raising=False)
     fake_client = MagicMock()
     fake_client.audio.transcriptions.create.side_effect = RuntimeError("Groq 500")
     audio = np.ones(16000, dtype=np.float32)
 
-    with patch.object(akira, "groq_client", fake_client), \
+    with patch.object(akira, "Groq", return_value=fake_client), \
+         patch.object(akira, "groq_client", fake_client), \
          patch("egress.check"), \
          patch.object(akira, "speak_and_wait") as mock_speak, \
          patch.object(akira, "_transcribe_local", side_effect=AssertionError("local Whisper must not run")):
@@ -245,6 +248,45 @@ def test_transcribe_command_no_local_fallback_on_groq_error(monkeypatch):
     assert res == ""
     mock_speak.assert_called_once()
     assert "groq" in mock_speak.call_args.args[0].lower()
+
+
+def test_shared_dangerous_actions_union_between_voice_and_text():
+    import akira
+    import guard_rules
+    import text_mode
+
+    assert guard_rules.is_dangerous_step is akira._is_dangerous_step
+    assert guard_rules.is_dangerous_step is text_mode._is_dangerous_step
+    for act in ("forget", "delete_files", "kill_process", "write_file", "edit_file", "shutdown_pc", "restore_files", "set_volume"):
+        assert act in guard_rules.DANGEROUS_ACTIONS
+        assert guard_rules.is_dangerous_step({"action": act, "parameter": "x"}) is True
+
+
+def test_wait_for_kokoro_warmup_waits_for_thread():
+    import threading
+    import time
+    import claude_handler
+
+    done = []
+
+    def slow_warm():
+        time.sleep(0.05)
+        done.append(True)
+
+    t = threading.Thread(target=slow_warm, daemon=True)
+    t.start()
+    with patch.object(claude_handler, "_kokoro_warmup_thread", t):
+        claude_handler.wait_for_kokoro_warmup(timeout=2.0)
+    assert done == [True]
+
+
+def test_voice_check_has_no_local_whisper_benchmark_flags():
+    import voice_check
+
+    parser = voice_check.build_parser()
+    opts = {opt for act in parser._actions for opt in act.option_strings}
+    assert "--benchmark-stt" not in opts
+    assert "--whisper-model" not in opts
 
 
 def test_voice_check_tts_mode_offline(monkeypatch):

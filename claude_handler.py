@@ -2516,6 +2516,7 @@ _KOKORO_COMMON_PHRASES: tuple[str, ...] = ("Haan?", "Done", "On it", "Got it.", 
 _kokoro_phrase_cache: dict[tuple[str, str], tuple[np.ndarray, int, np.ndarray]] = {}
 _kokoro_cache_lock = threading.Lock()
 _kokoro_warmup_started = False
+_kokoro_warmup_thread: threading.Thread | None = None
 
 # Reference to currently playing output audio for Acoustic Echo Cancellation (AEC)
 _current_tts_audio: np.ndarray | None = None
@@ -2621,9 +2622,9 @@ def _prewarm_kokoro_phrases(voice: str | None = None) -> int:
 
 def warmup_kokoro_async(voice: str | None = None) -> threading.Thread | None:
     """Load and warm Kokoro in a background daemon thread at startup."""
-    global _kokoro_warmup_started
+    global _kokoro_warmup_started, _kokoro_warmup_thread
     if _kokoro_warmup_started:
-        return None
+        return _kokoro_warmup_thread
     _kokoro_warmup_started = True
 
     def _worker():
@@ -2633,8 +2634,17 @@ def warmup_kokoro_async(voice: str | None = None) -> threading.Thread | None:
             print(f"[TTS] Kokoro warmed in background ({n} cached replies, {(time.perf_counter() - t0) * 1000:.0f}ms).")
 
     t = threading.Thread(target=_worker, name="kokoro_warmup", daemon=True)
+    _kokoro_warmup_thread = t
     t.start()
     return t
+
+
+def wait_for_kokoro_warmup(timeout: float | None = 60.0) -> bool:
+    """Block until Kokoro startup warmup finishes (or timeout)."""
+    t = _kokoro_warmup_thread
+    if t is not None and t.is_alive():
+        t.join(timeout=timeout)
+    return _kokoro_pipeline is not None or _kokoro_failed
 
 
 def stop_speaking() -> None:

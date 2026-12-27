@@ -111,17 +111,18 @@ def run_wake_mode(seconds: float = 15.0, calibrate_s: float = 4.0) -> int:
     return 0
 
 
-def _check_stt_prereqs(cloud_enabled: bool) -> None:
-    if cloud_enabled:
-        key = (os.getenv("SPEECH_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
-        if not key:
-            print("[ERROR] AKIRA_STT_CLOUD=1 is set, but SPEECH_API_KEY / GROQ_API_KEY is missing.")
-            sys.exit(1)
+def _check_stt_prereqs() -> None:
+    keys = [
+        (os.getenv(n) or "").strip()
+        for n in ("SPEECH_API_KEY", "GROQ_API_KEY", "GROQ_API_KEY_2")
+    ]
+    if not any(keys):
+        print("[ERROR] No Groq STT key found (SPEECH_API_KEY / GROQ_API_KEY / GROQ_API_KEY_2).")
+        sys.exit(1)
 
 
-def run_stt_mode(whisper_model: str = "base", calibrate_s: float = 4.0) -> int:
-    cloud_enabled = os.environ.get("AKIRA_STT_CLOUD", "0").strip().lower() in ("1", "true", "yes", "on")
-    _check_stt_prereqs(cloud_enabled)
+def run_stt_mode(calibrate_s: float = 4.0) -> int:
+    _check_stt_prereqs()
     _require_mic_or_exit(need_wake=False, calibrate_s=calibrate_s)
     try:
         print(f"[STT] Speak now (noise_floor={akira.noise_floor_tracker.current_floor:.1f})...")
@@ -133,73 +134,13 @@ def run_stt_mode(whisper_model: str = "base", calibrate_s: float = 4.0) -> int:
             return 1
 
         t_stt = time.perf_counter()
-        if cloud_enabled:
-            provider = "CLOUD"
-            transcript = akira.transcribe_command(audio)
-        else:
-            provider = "LOCAL"
-            transcript = akira._transcribe_local(audio, model_name=whisper_model)
+        transcript = akira.transcribe_command(audio)
         stt_ms = round((time.perf_counter() - t_stt) * 1000, 1)
         print(
-            f"[STT] provider={provider} model={whisper_model} | "
+            f"[STT] provider=CLOUD model=whisper-large-v3 | "
             f"noise_floor={akira.noise_floor_tracker.current_floor:.1f} | "
             f"vad_ms={vad_ms} stt_ms={stt_ms} | transcript={transcript!r}"
         )
-        return 0
-    finally:
-        akira.shutdown_voice()
-
-
-def run_benchmark_stt_mode(rounds: int = 4, calibrate_s: float = 4.0) -> int:
-    """Record English & Hinglish samples into RAM and compare multilingual base vs small on CPU."""
-    _require_mic_or_exit(need_wake=False, calibrate_s=calibrate_s)
-    prompts = [
-        "English 1 (e.g., 'Open Notepad and read my notes')",
-        "English 2 (e.g., 'Turn the volume up by twenty percent')",
-        "Hinglish 1 (e.g., 'Akira, YouTube pe lofi music chalao')",
-        "Hinglish 2 (e.g., 'Mera Downloads folder organize kar do')",
-    ]
-    recordings: list[tuple[str, np.ndarray]] = []
-    try:
-        for idx in range(max(1, rounds)):
-            label = prompts[idx] if idx < len(prompts) else f"Sample {idx + 1}"
-            print(f"\n[BENCH] Prompt {idx + 1}/{rounds}: Say {label}")
-            print("        Speak NOW! (listening...)", flush=True)
-            akira.flush_stream()
-            audio = audio_pipeline.record_command_vad(
-                akira.stream,
-                akira.vad_model,
-                initial_timeout_s=8.0,
-                max_duration_s=12.0,
-                noise_floor=akira.noise_floor_tracker,
-                media_playing_fn=audio_pipeline.is_media_playing,
-                live_level_cb=lambda rms, conf, th: print(
-                    f"\r        [mic] rms={rms:6.1f} vad={conf:.2f} floor={th:5.1f}   ",
-                    end="",
-                    flush=True,
-                ),
-            )
-            print()
-            if audio is None:
-                print(f"[BENCH] Skipped sample {idx + 1} (no speech detected).")
-                continue
-            recordings.append((label, audio))
-
-        if not recordings:
-            print("[BENCH] No speech samples captured.")
-            return 1
-
-        print("\n=== CPU MULTILINGUAL WHISPER BENCHMARK (base vs small) ===")
-        for model_name in ("base", "small"):
-            t_load = time.perf_counter()
-            akira._get_local_whisper_model(model_name)
-            load_ms = round((time.perf_counter() - t_load) * 1000, 1)
-            print(f"\n--- Model: {model_name} (CPU load={load_ms}ms) ---")
-            for label, audio in recordings:
-                t0 = time.perf_counter()
-                text = akira._transcribe_local(audio, model_name=model_name)
-                elapsed_ms = round((time.perf_counter() - t0) * 1000, 1)
-                print(f"  {label}: time={elapsed_ms}ms | transcript={text!r}")
         return 0
     finally:
         akira.shutdown_voice()
@@ -220,17 +161,17 @@ def run_tts_mode(text: str = "Akira local voice check active.", private: bool = 
         return 1
 
 
-def run_loop_mode(rounds: int = 1, whisper_model: str = "base", calibrate_s: float = 4.0) -> int:
-    cloud_stt = os.environ.get("AKIRA_STT_CLOUD", "0").strip().lower() in ("1", "true", "yes", "on")
-    _check_stt_prereqs(cloud_stt)
+def run_loop_mode(rounds: int = 1, calibrate_s: float = 4.0) -> int:
+    _check_stt_prereqs()
     _require_mic_or_exit(need_wake=True, calibrate_s=calibrate_s)
+    print("[TTS] Waiting for Kokoro warmup before listening...")
+    claude_handler.wait_for_kokoro_warmup(timeout=60.0)
     nf = akira.noise_floor_tracker
-    os.environ["AKIRA_LOCAL_WHISPER_MODEL"] = whisper_model
 
     completed = 0
     try:
         print(
-            f"[LOOP] Say 'Akira' to test (rounds={rounds}, whisper={whisper_model}, "
+            f"[LOOP] Say 'Akira' to test (rounds={rounds}, stt=Groq whisper-large-v3, "
             f"noise_floor={nf.current_floor:.1f}). NO system actions will execute."
         )
         while completed < rounds:
@@ -268,8 +209,7 @@ def run_loop_mode(rounds: int = 1, whisper_model: str = "base", calibrate_s: flo
                 t_stt = time.perf_counter()
                 transcript = akira.transcribe_command(audio)
                 stt_ms = round((time.perf_counter() - t_stt) * 1000, 1)
-                stt_loc = "CLOUD" if cloud_stt else "LOCAL"
-                print(f"[STAGE stt] provider={stt_loc} stt_ms={stt_ms} vad_ms={vad_ms} transcript={transcript!r}")
+                print(f"[STAGE stt] provider=CLOUD stt_ms={stt_ms} vad_ms={vad_ms} transcript={transcript!r}")
 
                 reply = f"You said: {transcript}" if transcript else "I did not catch that."
                 akira.akira_speaking = True
@@ -303,14 +243,12 @@ def build_parser() -> argparse.ArgumentParser:
     g = p.add_mutually_exclusive_group(required=True)
     g.add_argument("--mic", action="store_true", help="Calibrate room & inspect mic/noise-floor behavior")
     g.add_argument("--wake", action="store_true", help="Monitor live OpenWakeWord scores & noise floor")
-    g.add_argument("--stt", action="store_true", help="Record one command and test Whisper transcription")
-    g.add_argument("--benchmark-stt", action="store_true", help="Record English/Hinglish and benchmark base vs small")
+    g.add_argument("--stt", action="store_true", help="Record one command and test Groq STT")
     g.add_argument("--tts", action="store_true", help="Speak text using local TTS (Kokoro -> pyttsx3)")
     g.add_argument("--loop", action="store_true", help="Run wake -> record -> print -> speak-back loop")
     p.add_argument("--seconds", type=float, default=10.0, help="Duration for --mic / --wake")
     p.add_argument("--calibrate-s", type=float, default=4.0, help="Startup calibration duration (3-5s)")
-    p.add_argument("--whisper-model", default="base", choices=["base", "small"], help="Whisper CPU model")
-    p.add_argument("--rounds", type=int, default=1, help="Rounds for --loop or sample count for --benchmark-stt")
+    p.add_argument("--rounds", type=int, default=1, help="Rounds for --loop")
     p.add_argument("--text", default="Akira local voice check active.", help="Text for --tts")
     p.add_argument("--private", action="store_true", help="Force private local-only TTS check")
     return p
@@ -323,14 +261,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.wake:
         return run_wake_mode(seconds=args.seconds, calibrate_s=args.calibrate_s)
     if args.stt:
-        return run_stt_mode(whisper_model=args.whisper_model, calibrate_s=args.calibrate_s)
-    if args.benchmark_stt:
-        rounds = args.rounds if args.rounds > 1 else 4
-        return run_benchmark_stt_mode(rounds=rounds, calibrate_s=args.calibrate_s)
+        return run_stt_mode(calibrate_s=args.calibrate_s)
     if args.tts:
         return run_tts_mode(text=args.text, private=args.private)
     if args.loop:
-        return run_loop_mode(rounds=args.rounds, whisper_model=args.whisper_model, calibrate_s=args.calibrate_s)
+        return run_loop_mode(rounds=args.rounds, calibrate_s=args.calibrate_s)
     return 0
 
 

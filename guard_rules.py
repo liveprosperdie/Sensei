@@ -388,12 +388,15 @@ def _risky_pattern() -> re.Pattern | None:
     return _cached_risky_pattern
 
 
-# Dangerous actions — safety net catches these if Claude forgets to gate them
+# Dangerous actions — single shared safety-net union for voice (akira.py) and
+# text mode (text_mode.py). Stricter union of both sets + system_control.TIER2_ACTIONS.
 DANGEROUS_ACTIONS = frozenset({
     "close_application", "shutdown", "restart", "hibernate",
     "edit_file", "uninstall_application",
-    "write_file",  # overwrites file content — gated same as edit_file
+    "write_file",       # overwrites file content — gated same as edit_file
     "wipe_all_memory",  # deletes all logs and core profile — gated
+    "forget",           # deletes local memory notes — always confirmation-gated
+    "delete_files", "kill_process", "restore_files", "set_volume",
     "clear_temp_files", "empty_recycle_bin", "clear_browser_cache", "run_disk_cleanup",
     "sleep_pc", "hibernate_pc", "shutdown_pc", "restart_pc", "sign_out",
 })
@@ -423,7 +426,8 @@ RISKY_WORKSPACE_PARAMS = frozenset({
 })
 
 
-def _is_dangerous_step_fallback(step: dict) -> bool:
+def is_dangerous_step(step: dict) -> bool:
+    """True if this action step must be confirmation-gated by the safety net."""
     action = step.get("action")
     if action in DANGEROUS_ACTIONS:
         return True
@@ -445,6 +449,9 @@ def _is_dangerous_step_fallback(step: dict) -> bool:
         except Exception:
             return True
     return False
+
+
+_is_dangerous_step_fallback = is_dangerous_step
 
 
 def _akira_classifier():
