@@ -1,7 +1,7 @@
 """config.py — Centralized non-secret defaults for Akira (voice-loop branch).
 
-Every setting keeps the same default value as before and can still be overridden
-by setting the matching environment variable. Secrets belong in .env only.
+Every setting keeps its default value here and can still be overridden by
+setting the matching environment variable. Secrets belong in .env only.
 """
 
 from __future__ import annotations
@@ -38,10 +38,22 @@ AKIRA_WAKE_THRESHOLD: float = get_float("AKIRA_WAKE_THRESHOLD", 0.08)
 AKIRA_DISABLE_VAD_INTERRUPT: bool = get_bool("AKIRA_DISABLE_VAD_INTERRUPT", True)
 MIC_ENERGY_THRESHOLD: float = get_float("MIC_ENERGY_THRESHOLD", 120.0)
 
+# ── Load Mode (LIGHT / HEAVY) & Safety Policy ─────────────────────────────────
+AKIRA_LOAD_MODE: str = get_str("AKIRA_LOAD_MODE", "auto")
+AKIRA_LOAD_CPU_LIGHT_MIN: float = get_float("AKIRA_LOAD_CPU_LIGHT_MIN", 75.0)
+AKIRA_LOAD_CPU_HEAVY_MAX: float = get_float("AKIRA_LOAD_CPU_HEAVY_MAX", 55.0)
+AKIRA_LOAD_RAM_FREE_LIGHT_GB: float = get_float("AKIRA_LOAD_RAM_FREE_LIGHT_GB", 3.0)
+AKIRA_LOAD_RAM_FREE_HEAVY_GB: float = get_float("AKIRA_LOAD_RAM_FREE_HEAVY_GB", 4.0)
+AKIRA_LOAD_HOLD_SECONDS: float = get_float("AKIRA_LOAD_HOLD_SECONDS", 15.0)
+
+# Strict safety defaults (active in BOTH LIGHT and HEAVY modes):
+# Guard finishes BEFORE any action executes by default (AKIRA_GUARD_PARALLEL=False).
+AKIRA_GUARD_PARALLEL: bool = get_bool("AKIRA_GUARD_PARALLEL", False)
+AKIRA_RELIABILITY_GATE: bool = get_bool("AKIRA_RELIABILITY_GATE", True)
+
 # ── LLM Routing & Mode ────────────────────────────────────────────────────────
 AKIRA_DISABLE_CLAUDE: bool = get_bool("AKIRA_DISABLE_CLAUDE", True)
 AKIRA_DEV_DIRECT_KEYS: bool = get_bool("AKIRA_DEV_DIRECT_KEYS", True)
-AKIRA_TIER: str = get_str("AKIRA_TIER", "pro")
 GROQ_MODEL: str = get_str("GROQ_MODEL", "openai/gpt-oss-120b")
 GROQ_ROUTER_MODEL: str = get_str("GROQ_ROUTER_MODEL", "openai/gpt-oss-120b")
 GROQ_ROUTER_FALLBACK_MODEL: str = get_str("GROQ_ROUTER_FALLBACK_MODEL", "qwen/qwen3.8-27b")
