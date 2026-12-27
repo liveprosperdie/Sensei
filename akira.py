@@ -748,19 +748,19 @@ def _transcribe_local(audio_or_path, model_name: str | None = None) -> str:
 def transcribe_command(audio: np.ndarray) -> str:
     """Transcribe voice audio directly via Groq whisper-large-v3 API.
 
-    No local Whisper fallback: if Groq is unconfigured or fails, speaks a clear error.
-    Does not force language='en' unless AKIRA_STT_LANGUAGE is explicitly set.
+    Tries SPEECH_API_KEY -> GROQ_API_KEY -> GROQ_API_KEY_2, retrying with the
+    next key on error/rate limit. No local Whisper fallback: if all keys fail
+    or none are configured, speaks a clear error.
     """
     if audio is None or len(audio) < 1600:  # < 0.1s
         return ""
 
-    stt_key = (
-        os.getenv("SPEECH_API_KEY")
-        or os.getenv("GROQ_API_KEY")
-        or os.getenv("GROQ_API_KEY_2")
-        or ""
-    ).strip()
-    if not stt_key and groq_client is None:
+    keys: list[str] = []
+    for env_name in ("SPEECH_API_KEY", "GROQ_API_KEY", "GROQ_API_KEY_2"):
+        val = (os.getenv(env_name) or "").strip()
+        if val and val not in keys:
+            keys.append(val)
+    if not keys and groq_client is None:
         print("[stt] ERROR: SPEECH_API_KEY, GROQ_API_KEY, and GROQ_API_KEY_2 are all unset.")
         speak_and_wait("Speech transcription failed because no Groq API key is configured.")
         return ""
@@ -781,24 +781,29 @@ def transcribe_command(audio: np.ndarray) -> str:
             provider="Groq",
             byte_count=wav_size,
         )
-        try:
-            client = groq_client if groq_client is not None else Groq(api_key=stt_key)
-            lang_override = (os.environ.get("AKIRA_STT_LANGUAGE") or "").strip()
-            req_kwargs = {
-                "model": "whisper-large-v3",
-                "temperature": 0.0,
-                "prompt": "Akira, Spotify, YouTube, Brave, Chrome, Excel, Word, PowerPoint, Windows.",
-            }
-            if lang_override and lang_override.lower() != "auto":
-                req_kwargs["language"] = lang_override
-            with open(temp_path, "rb") as f:
-                result = client.audio.transcriptions.create(file=f, **req_kwargs)
-            raw_text = result.text.strip()
-            return audio_pipeline.clean_transcription_text(raw_text)
-        except Exception as groq_err:
-            print(f"[stt] ERROR: Groq whisper-large-v3 API failed: {groq_err}")
-            speak_and_wait("Speech transcription failed because the Groq speech API is unavailable.")
-            return ""
+        lang_override = (os.environ.get("AKIRA_STT_LANGUAGE") or "").strip()
+        req_kwargs = {
+            "model": "whisper-large-v3",
+            "temperature": 0.0,
+            "prompt": "Akira, Spotify, YouTube, Brave, Chrome, Excel, Word, PowerPoint, Windows.",
+        }
+        if lang_override and lang_override.lower() != "auto":
+            req_kwargs["language"] = lang_override
+
+        clients = [Groq(api_key=k) for k in keys] if keys else [groq_client]
+        last_err: Exception | None = None
+        for idx, client in enumerate(clients):
+            try:
+                with open(temp_path, "rb") as f:
+                    result = client.audio.transcriptions.create(file=f, **req_kwargs)
+                raw_text = result.text.strip()
+                return audio_pipeline.clean_transcription_text(raw_text)
+            except Exception as groq_err:
+                last_err = groq_err
+                print(f"[stt] Groq whisper key #{idx + 1} failed: {groq_err}")
+        print(f"[stt] ERROR: All Groq whisper keys failed: {last_err}")
+        speak_and_wait("Speech transcription failed because the Groq speech API is unavailable.")
+        return ""
     finally:
         try:
             os.remove(temp_path)

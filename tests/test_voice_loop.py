@@ -113,27 +113,32 @@ def test_mic_change_triggers_recalibration():
     assert nf.check_mic_changed((2, "Headset Mic", 16000.0)) is True
 
 
-def test_local_whisper_uses_in_memory_multilingual_audio_no_file(monkeypatch):
+def test_transcribe_command_retries_groq_api_key_2_on_rate_limit(monkeypatch):
     import akira
 
-    monkeypatch.setenv("AKIRA_STT_CLOUD", "0")
-    monkeypatch.setenv("AKIRA_LOCAL_WHISPER_MODEL", "base")
+    monkeypatch.setenv("SPEECH_API_KEY", "key-1")
+    monkeypatch.setenv("GROQ_API_KEY", "key-1")
+    monkeypatch.setenv("GROQ_API_KEY_2", "key-2")
 
-    fake_model = MagicMock()
-    fake_model.transcribe.return_value = {"text": "YouTube pe lofi chalao"}
+    used_keys = []
 
-    audio = np.ones(16000, dtype=np.int16) * 1000
-    with patch.object(akira, "_get_local_whisper_model", return_value=fake_model) as mock_get, \
-         patch.object(tempfile, "NamedTemporaryFile", side_effect=AssertionError("must not write wav file")):
+    def fake_groq(api_key):
+        used_keys.append(api_key)
+        c = MagicMock()
+        if api_key == "key-1":
+            c.audio.transcriptions.create.side_effect = RuntimeError("429 Rate limit")
+        else:
+            c.audio.transcriptions.create.return_value = SimpleNamespace(text="YouTube pe lofi chalao")
+        return c
+
+    audio = np.ones(16000, dtype=np.float32)
+    with patch.object(akira, "Groq", side_effect=fake_groq), \
+         patch("egress.check"), \
+         patch.object(akira, "_transcribe_local", side_effect=AssertionError("local Whisper must not run")):
         result = akira.transcribe_command(audio)
 
     assert result == "YouTube pe lofi chalao"
-    mock_get.assert_called_once()
-    args, kwargs = fake_model.transcribe.call_args
-    assert isinstance(args[0], np.ndarray)
-    assert args[0].dtype == np.float32
-    assert kwargs.get("fp16") is False
-    assert "language" not in kwargs  # multilingual auto-detect for English + Hinglish
+    assert used_keys == ["key-1", "key-2"]
 
 
 def test_tts_prefers_kokoro_cpu_falls_back_to_pyttsx3_and_keeps_edge_off(monkeypatch, capsys):

@@ -32,7 +32,6 @@ def get_float(name: str, default: float) -> float:
 
 
 # ── Voice / Audio ─────────────────────────────────────────────────────────────
-AKIRA_STT_CLOUD: str = get_str("AKIRA_STT_CLOUD", "1")
 AKIRA_TTS_CLOUD: str = get_str("AKIRA_TTS_CLOUD", "0")
 AKIRA_KOKORO_VOICE: str = get_str("AKIRA_KOKORO_VOICE", "af_heart")
 AKIRA_WAKE_THRESHOLD: float = get_float("AKIRA_WAKE_THRESHOLD", 0.08)
