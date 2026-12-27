@@ -116,7 +116,7 @@ def test_mic_change_triggers_recalibration():
 def test_local_whisper_uses_in_memory_multilingual_audio_no_file(monkeypatch):
     import akira
 
-    monkeypatch.delenv("AKIRA_STT_CLOUD", raising=False)
+    monkeypatch.setenv("AKIRA_STT_CLOUD", "0")
     monkeypatch.setenv("AKIRA_LOCAL_WHISPER_MODEL", "base")
 
     fake_model = MagicMock()

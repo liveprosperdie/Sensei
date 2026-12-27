@@ -740,15 +740,17 @@ def _transcribe_local(audio_or_path, model_name: str | None = None) -> str:
 
 
 def transcribe_command(audio: np.ndarray) -> str:
-    """Transcribe voice audio: local multilingual Whisper on CPU by default (zero saved audio).
+    """Transcribe voice audio: Groq whisper-large-v3 by default (AKIRA_STT_CLOUD=1),
+    with local multilingual Whisper on CPU as the offline fallback.
 
-    Cloud Groq Whisper runs only when the user opts in with AKIRA_STT_CLOUD=1.
+    Does not force language='en' unless AKIRA_STT_LANGUAGE is explicitly set, so
+    English and Hinglish both auto-detect cleanly.
     """
     if audio is None or len(audio) < 1600:  # < 0.1s
         return ""
 
-    stt_cloud_env = os.environ.get("AKIRA_STT_CLOUD", "0").strip().lower()
-    cloud_enabled = stt_cloud_env in ("1", "true", "yes", "on")
+    stt_cloud_env = os.environ.get("AKIRA_STT_CLOUD", "1").strip().lower()
+    cloud_enabled = stt_cloud_env not in ("0", "false", "no", "off")
 
     if not cloud_enabled:
         try:
@@ -758,7 +760,7 @@ def transcribe_command(audio: np.ndarray) -> str:
             speak_and_wait("Speech transcription is unavailable right now.")
             return ""
 
-    # Opt-in Cloud STT via Groq (Groq multipart upload requires a transient WAV handle)
+    # Default Cloud STT via Groq (Groq multipart upload requires a transient WAV handle)
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         temp_path = f.name
     sf.write(temp_path, audio, 16000)
@@ -778,14 +780,16 @@ def transcribe_command(audio: np.ndarray) -> str:
         try:
             if groq_client is None:
                 raise RuntimeError("GROQ_API_KEY / SPEECH_API_KEY is not set")
+            lang_override = (os.environ.get("AKIRA_STT_LANGUAGE") or "").strip()
+            req_kwargs = {
+                "model": "whisper-large-v3",
+                "temperature": 0.0,
+                "prompt": "Akira, Spotify, YouTube, Brave, Chrome, Excel, Word, PowerPoint, Windows.",
+            }
+            if lang_override and lang_override.lower() != "auto":
+                req_kwargs["language"] = lang_override
             with open(temp_path, "rb") as f:
-                result = groq_client.audio.transcriptions.create(
-                    model="whisper-large-v3",
-                    file=f,
-                    language="en",
-                    temperature=0.0,
-                    prompt="Akira, Spotify, YouTube, Brave, Chrome, Excel, Word, PowerPoint, Windows.",
-                )
+                result = groq_client.audio.transcriptions.create(file=f, **req_kwargs)
             raw_text = result.text.strip()
             return audio_pipeline.clean_transcription_text(raw_text)
         except Exception as groq_err:
