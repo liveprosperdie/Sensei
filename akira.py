@@ -340,6 +340,12 @@ def startup_voice(
         vad_thread = threading.Thread(target=_vad_listener, daemon=True)
         vad_thread.start()
 
+    # Load and warm Kokoro TTS in the background without blocking startup
+    try:
+        claude_handler.warmup_kokoro_async()
+    except Exception as e:
+        print(f"[TTS] background warmup skipped: {e}")
+
     _voice_started = True
     timings_ms["total_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
     return {
