@@ -104,9 +104,15 @@ def _end_session() -> None:
         _active_session_id = None
 
 
+import config
 # ── Init ──────────────────────────────────────────────────────────────────────
 
-speech_api_key = (os.getenv("SPEECH_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
+speech_api_key = (
+    os.getenv("SPEECH_API_KEY")
+    or os.getenv("GROQ_API_KEY")
+    or os.getenv("GROQ_API_KEY_2")
+    or ""
+).strip()
 groq_client = Groq(api_key=speech_api_key) if speech_api_key else None
 if os.getenv("SPEECH_API_KEY"):
     print("[speech] Dedicated SPEECH_API_KEY configured for Whisper transcription")
@@ -174,7 +180,7 @@ atexit.register(_cleanup_avatar)
 
 # Score above which "Akira" counts as heard (kept separate from noise floor).
 # Set AKIRA_WAKE_DEBUG=1 to print live scores and tune it.
-WAKE_THRESHOLD = float(os.getenv("AKIRA_WAKE_THRESHOLD", "0.08"))
+WAKE_THRESHOLD = config.get_float("AKIRA_WAKE_THRESHOLD", 0.08)
 WAKE_DEBUG     = os.getenv("AKIRA_WAKE_DEBUG", "") not in ("", "0", "false")
 
 # Resolve the wake model next to THIS file, not against the current working
@@ -740,27 +746,25 @@ def _transcribe_local(audio_or_path, model_name: str | None = None) -> str:
 
 
 def transcribe_command(audio: np.ndarray) -> str:
-    """Transcribe voice audio: Groq whisper-large-v3 by default (AKIRA_STT_CLOUD=1),
-    with local multilingual Whisper on CPU as the offline fallback.
+    """Transcribe voice audio directly via Groq whisper-large-v3 API.
 
-    Does not force language='en' unless AKIRA_STT_LANGUAGE is explicitly set, so
-    English and Hinglish both auto-detect cleanly.
+    No local Whisper fallback: if Groq is unconfigured or fails, speaks a clear error.
+    Does not force language='en' unless AKIRA_STT_LANGUAGE is explicitly set.
     """
     if audio is None or len(audio) < 1600:  # < 0.1s
         return ""
 
-    stt_cloud_env = os.environ.get("AKIRA_STT_CLOUD", "1").strip().lower()
-    cloud_enabled = stt_cloud_env not in ("0", "false", "no", "off")
+    stt_key = (
+        os.getenv("SPEECH_API_KEY")
+        or os.getenv("GROQ_API_KEY")
+        or os.getenv("GROQ_API_KEY_2")
+        or ""
+    ).strip()
+    if not stt_key and groq_client is None:
+        print("[stt] ERROR: SPEECH_API_KEY, GROQ_API_KEY, and GROQ_API_KEY_2 are all unset.")
+        speak_and_wait("Speech transcription failed because no Groq API key is configured.")
+        return ""
 
-    if not cloud_enabled:
-        try:
-            return _transcribe_local(audio)
-        except Exception as e:
-            print(f"[stt] Local whisper failed: {e}")
-            speak_and_wait("Speech transcription is unavailable right now.")
-            return ""
-
-    # Default Cloud STT via Groq (Groq multipart upload requires a transient WAV handle)
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         temp_path = f.name
     sf.write(temp_path, audio, 16000)
@@ -778,8 +782,7 @@ def transcribe_command(audio: np.ndarray) -> str:
             byte_count=wav_size,
         )
         try:
-            if groq_client is None:
-                raise RuntimeError("GROQ_API_KEY / SPEECH_API_KEY is not set")
+            client = groq_client if groq_client is not None else Groq(api_key=stt_key)
             lang_override = (os.environ.get("AKIRA_STT_LANGUAGE") or "").strip()
             req_kwargs = {
                 "model": "whisper-large-v3",
@@ -789,17 +792,13 @@ def transcribe_command(audio: np.ndarray) -> str:
             if lang_override and lang_override.lower() != "auto":
                 req_kwargs["language"] = lang_override
             with open(temp_path, "rb") as f:
-                result = groq_client.audio.transcriptions.create(file=f, **req_kwargs)
+                result = client.audio.transcriptions.create(file=f, **req_kwargs)
             raw_text = result.text.strip()
             return audio_pipeline.clean_transcription_text(raw_text)
         except Exception as groq_err:
-            print(f"[stt] Groq whisper failed ({groq_err}), attempting local fallback...")
-            try:
-                return _transcribe_local(audio)
-            except Exception as local_err:
-                print(f"[stt] Local fallback also failed: {local_err}")
-                speak_and_wait("Speech transcription is unavailable right now.")
-                return ""
+            print(f"[stt] ERROR: Groq whisper-large-v3 API failed: {groq_err}")
+            speak_and_wait("Speech transcription failed because the Groq speech API is unavailable.")
+            return ""
     finally:
         try:
             os.remove(temp_path)

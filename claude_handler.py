@@ -195,42 +195,50 @@ def _groq_fallback_call(system_prompt: str, user_block: str, max_tokens: int = 1
                         feature: str = "claude_handler._groq_fallback_call",
                         item_name: str = "this content",
                         max_chars: int = 4000) -> str | None:
-    """100% free Groq fallback when local servant is unavailable and Claude API is disabled."""
-    groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("SPEECH_API_KEY") or "").strip()
-    if not groq_key:
+    """100% free Groq fallback when local servant is unavailable and Claude API is disabled.
+
+    Uses GROQ_API_KEY, falling back to GROQ_API_KEY_2 (and then SPEECH_API_KEY) if unset or failed.
+    """
+    keys = []
+    for env_name in ("GROQ_API_KEY", "GROQ_API_KEY_2", "SPEECH_API_KEY"):
+        val = (os.environ.get(env_name) or "").strip()
+        if val and val not in keys:
+            keys.append(val)
+    if not keys:
         return None
     import egress
-    try:
-        from groq import Groq
-        g_client = Groq(api_key=groq_key)
-        model = os.environ.get("GROQ_ESCALATION_MODEL") or os.environ.get("GROQ_MODEL") or "openai/gpt-oss-120b"
-        safe_max = min(max_tokens, 900 if "qwen" in model.lower() else 4000)
-        kwargs = {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_block},
-            ],
-            "max_tokens": safe_max,
-            "temperature": 0.2,
-            "timeout": timeout,
-        }
-        if json_mode:
-            kwargs["response_format"] = {"type": "json_object"}
-        resp = egress.groq_chat_create(
-            g_client,
-            egress_label=egress_label,
-            feature=feature,
-            item_name=item_name,
-            max_chars=max_chars,
-            **kwargs,
-        )
-        return (resp.choices[0].message.content or "").strip() or None
-    except egress.EgressDenied:
-        raise
-    except Exception as e:
-        print(f"[_groq_fallback_call] Groq fallback error: {e}")
-        return None
+    from groq import Groq
+    model = os.environ.get("GROQ_ESCALATION_MODEL") or os.environ.get("GROQ_MODEL") or "openai/gpt-oss-120b"
+    safe_max = min(max_tokens, 900 if "qwen" in model.lower() else 4000)
+    kwargs = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_block},
+        ],
+        "max_tokens": safe_max,
+        "temperature": 0.2,
+        "timeout": timeout,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+    for idx, groq_key in enumerate(keys):
+        try:
+            g_client = Groq(api_key=groq_key)
+            resp = egress.groq_chat_create(
+                g_client,
+                egress_label=egress_label,
+                feature=feature,
+                item_name=item_name,
+                max_chars=max_chars,
+                **kwargs,
+            )
+            return (resp.choices[0].message.content or "").strip() or None
+        except egress.EgressDenied:
+            raise
+        except Exception as e:
+            print(f"[_groq_fallback_call] Groq key #{idx + 1} error: {e}")
+    return None
 
 # ── Timeouts for the reasoning tier ──────────────────────────────────────────
 # The reasoning passes are a different shape from the fast path: they generate

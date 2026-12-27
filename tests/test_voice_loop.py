@@ -180,6 +180,68 @@ def test_tts_private_never_calls_edge_even_when_cloud_enabled(monkeypatch):
         assert claude_handler._last_tts_metrics["engine"] == "kokoro"
 
 
+def test_config_defaults_and_env_override(monkeypatch):
+    import config
+
+    monkeypatch.delenv("AKIRA_DEV_DIRECT_KEYS", raising=False)
+    monkeypatch.delenv("GITHUB_APP_CLIENT_ID", raising=False)
+    monkeypatch.delenv("GITHUB_APP_SLUG", raising=False)
+    assert config.get_bool("AKIRA_DEV_DIRECT_KEYS", True) is True
+    assert config.GITHUB_APP_CLIENT_ID == ""
+    assert config.GITHUB_APP_SLUG == ""
+
+    monkeypatch.setenv("AKIRA_DEV_DIRECT_KEYS", "false")
+    assert config.get_bool("AKIRA_DEV_DIRECT_KEYS", True) is False
+
+
+def test_groq_api_key_2_fallback(monkeypatch):
+    import claude_handler
+
+    monkeypatch.setenv("GROQ_API_KEY", "bad-key-1")
+    monkeypatch.setenv("GROQ_API_KEY_2", "good-key-2")
+    monkeypatch.delenv("SPEECH_API_KEY", raising=False)
+
+    used_keys = []
+
+    def fake_groq_client(api_key):
+        used_keys.append(api_key)
+        return MagicMock()
+
+    calls = [0]
+
+    def fake_chat_create(client, **kwargs):
+        calls[0] += 1
+        if calls[0] == 1:
+            raise RuntimeError("429 rate limit")
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok from key 2"))])
+
+    with patch("groq.Groq", side_effect=fake_groq_client), \
+         patch("egress.groq_chat_create", side_effect=fake_chat_create):
+        out = claude_handler._groq_fallback_call("sys", "user", egress_label="ROUTING")
+
+    assert out == "ok from key 2"
+    assert used_keys == ["bad-key-1", "good-key-2"]
+
+
+def test_transcribe_command_no_local_fallback_on_groq_error(monkeypatch):
+    import akira
+
+    monkeypatch.setenv("SPEECH_API_KEY", "dummy-key")
+    fake_client = MagicMock()
+    fake_client.audio.transcriptions.create.side_effect = RuntimeError("Groq 500")
+    audio = np.ones(16000, dtype=np.float32)
+
+    with patch.object(akira, "groq_client", fake_client), \
+         patch("egress.check"), \
+         patch.object(akira, "speak_and_wait") as mock_speak, \
+         patch.object(akira, "_transcribe_local", side_effect=AssertionError("local Whisper must not run")):
+        res = akira.transcribe_command(audio)
+
+    assert res == ""
+    mock_speak.assert_called_once()
+    assert "groq" in mock_speak.call_args.args[0].lower()
+
+
 def test_voice_check_tts_mode_offline(monkeypatch):
     import claude_handler
     import voice_check

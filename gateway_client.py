@@ -39,10 +39,10 @@ class GatewayReply:
 
 
 def is_dev_direct_keys() -> bool:
-    """Check if the developer explicitly opted into using local .env keys directly."""
+    """Check if the developer is using local .env keys directly (default True for now)."""
     global _dev_warning_shown
-    val = (os.environ.get("AKIRA_DEV_DIRECT_KEYS") or "").strip().lower()
-    active = val in ("1", "true", "yes", "on")
+    import config
+    active = config.get_bool("AKIRA_DEV_DIRECT_KEYS", True)
     if active and not _dev_warning_shown:
         with _lock:
             if not _dev_warning_shown:
