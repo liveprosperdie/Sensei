@@ -16,6 +16,13 @@ import numpy as np
 import pyaudio
 
 
+def compute_rms_int16(audio_int16: np.ndarray) -> float:
+    """Return root-mean-square amplitude for an int16 PCM array."""
+    if audio_int16 is None or audio_int16.size == 0:
+        return 0.0
+    return float(np.sqrt(np.mean(audio_int16.astype(np.float32) ** 2)))
+
+
 def measure_rms_segment(stream, duration_s: float, chunk_size: int = 1280) -> tuple[float, float, list[float]]:
     """Record audio for duration_s and return (avg_rms, max_rms, list_of_rms)."""
     num_chunks = int(duration_s * 16000 / chunk_size)
@@ -25,7 +32,7 @@ def measure_rms_segment(stream, duration_s: float, chunk_size: int = 1280) -> tu
         try:
             chunk = stream.read(chunk_size, exception_on_overflow=False)
             audio_np = np.frombuffer(chunk, dtype=np.int16)
-            rms = float(np.sqrt(np.mean(audio_np.astype(np.float32) ** 2)))
+            rms = compute_rms_int16(audio_np)
             rms_values.append(rms)
         except Exception:
             continue

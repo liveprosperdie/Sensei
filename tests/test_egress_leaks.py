@@ -945,7 +945,25 @@ def test_phase2_egress_denied_handled_by_all_callers(tmp_path, monkeypatch):
     cap.assert_no_cloud_leaks()
 
 
-def test_stt_default_groq_disclosed_default(tmp_path, monkeypatch):
+def test_stt_default_local_no_cloud_leaks(tmp_path, monkeypatch):
+    import akira
+    import numpy as np
+
+    log_path = tmp_path / "egress_log.jsonl"
+    monkeypatch.setenv("AKIRA_EGRESS_LOG_PATH", str(log_path))
+    monkeypatch.delenv("AKIRA_STT_CLOUD", raising=False)
+
+    audio = np.zeros(16000, dtype=np.float32)
+
+    with EgressCapture() as cap, \
+         patch.object(akira, "_transcribe_local", return_value="local default transcript") as mock_local:
+        text = akira.transcribe_command(audio)
+        assert text == "local default transcript"
+        mock_local.assert_called_once()
+        assert len(cap.cloud_events) == 0
+
+
+def test_stt_opt_in_groq_disclosed_default(tmp_path, monkeypatch):
     import json
     import akira
     import numpy as np

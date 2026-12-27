@@ -107,10 +107,9 @@ def _end_session() -> None:
 # ── Init ──────────────────────────────────────────────────────────────────────
 
 speech_api_key = (os.getenv("SPEECH_API_KEY") or os.getenv("GROQ_API_KEY") or "").strip()
-groq_client = Groq(api_key=speech_api_key)
+groq_client = Groq(api_key=speech_api_key) if speech_api_key else None
 if os.getenv("SPEECH_API_KEY"):
     print("[speech] Dedicated SPEECH_API_KEY configured for Whisper transcription")
-openwakeword.utils.download_models()
 
 # ── Multi-Action Chain Throttling & Pacing ───────────────────────────────────
 AKIRA_CHAIN_STAGGER_MS = int(os.environ.get("AKIRA_CHAIN_STAGGER_MS", "300"))
@@ -173,8 +172,8 @@ def _cleanup_avatar() -> None:
 
 atexit.register(_cleanup_avatar)
 
-# Score above which "Akira" counts as heard. Defined here because the startup
-# banner reports it — set AKIRA_WAKE_DEBUG=1 to print live scores and tune it.
+# Score above which "Akira" counts as heard (kept separate from noise floor).
+# Set AKIRA_WAKE_DEBUG=1 to print live scores and tune it.
 WAKE_THRESHOLD = float(os.getenv("AKIRA_WAKE_THRESHOLD", "0.08"))
 WAKE_DEBUG     = os.getenv("AKIRA_WAKE_DEBUG", "") not in ("", "0", "false")
 
@@ -184,22 +183,13 @@ _WAKE_MODEL = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                            "akira.onnx")
 oww_model = None
 _WAKE_KEY = None
-if os.path.isfile(_WAKE_MODEL):
-    try:
-        oww_model = WakeModel(wakeword_models=[_WAKE_MODEL], inference_framework="onnx")
-        _WAKE_KEY = next(iter(oww_model.models.keys()), None)
-    except Exception as e:
-        print(f"[akira] Wake model load warning: {e}")
-else:
-    try:
-        oww_model = WakeModel()
-        _WAKE_KEY = next(iter(oww_model.models.keys()), None)
-        print(f"[akira] Custom model akira.onnx not found — loaded openwakeword default model: {_WAKE_KEY}")
-    except Exception as e:
-        print(f"[akira] Voice wake model (akira.onnx) not found. VAD speech-detection active (listening for speech).")
-
-if _WAKE_KEY:
-    print(f"[wake] model '{_WAKE_KEY}' loaded, threshold {WAKE_THRESHOLD}")
+mic = None
+stream = None
+vad_model = None
+vad_thread = None
+_vad_stop_event = threading.Event()
+_voice_started = False
+noise_floor_tracker = audio_pipeline.AdaptiveNoiseFloor()
 
 # Resolved tier config, printed once at startup. The five layers are independent
 # env vars, so the effective configuration is not readable from any single one —
@@ -238,21 +228,149 @@ if not _hw_config["thresholds"]["measured"]:
 for _e in _hw_config["probe_errors"]:
     print(f"[hardware] PROBE: {_e}")
 
-mic = pyaudio.PyAudio()
-stream = mic.open(format=pyaudio.paInt16, channels=1, rate=16000,
-                  input=True, frames_per_buffer=1280)
 
-try:
-    vad_model, _ = torch.hub.load(
-        repo_or_dir="snakers4/silero-vad", model="silero_vad", force_reload=False
-    )
-except Exception:
-    import os
+def _load_wake_model() -> tuple:
+    """Load the OpenWakeWord model lazily."""
+    global oww_model, _WAKE_KEY
+    if oww_model is not None:
+        return oww_model, _WAKE_KEY
+    if os.path.isfile(_WAKE_MODEL):
+        try:
+            oww_model = WakeModel(wakeword_models=[_WAKE_MODEL], inference_framework="onnx")
+            _WAKE_KEY = next(iter(oww_model.models.keys()), None)
+        except Exception as e:
+            print(f"[akira] Wake model load warning: {e}")
+    else:
+        try:
+            oww_model = WakeModel()
+            _WAKE_KEY = next(iter(oww_model.models.keys()), None)
+            print(f"[akira] Custom model akira.onnx not found — loaded openwakeword default model: {_WAKE_KEY}")
+        except Exception:
+            print("[akira] Voice wake model (akira.onnx) not found. VAD speech-detection active (listening for speech).")
+    if _WAKE_KEY:
+        print(f"[wake] model '{_WAKE_KEY}' loaded, threshold {WAKE_THRESHOLD}")
+    return oww_model, _WAKE_KEY
+
+
+def _load_vad_model():
+    """Load Silero VAD model lazily (prefers cached JIT before network hub)."""
+    global vad_model
+    if vad_model is not None:
+        return vad_model
     _jit_path = os.path.expanduser(r"~/.cache/torch/hub/snakers4_silero-vad_master/src/silero_vad/data/silero_vad.jit")
     if os.path.exists(_jit_path):
-        vad_model = torch.jit.load(_jit_path)
-    else:
-        raise
+        try:
+            vad_model = torch.jit.load(_jit_path)
+            return vad_model
+        except Exception:
+            pass
+    try:
+        vad_model, _ = torch.hub.load(
+            repo_or_dir="snakers4/silero-vad", model="silero_vad", force_reload=False
+        )
+    except Exception:
+        if os.path.exists(_jit_path):
+            vad_model = torch.jit.load(_jit_path)
+        else:
+            raise
+    return vad_model
+
+
+def _open_mic_stream(frames_per_buffer: int = 1280):
+    """Open PyAudio instance and 16kHz mono input stream."""
+    global mic, stream
+    if mic is None:
+        mic = pyaudio.PyAudio()
+    if stream is None:
+        stream = mic.open(
+            format=pyaudio.paInt16,
+            channels=1,
+            rate=16000,
+            input=True,
+            frames_per_buffer=frames_per_buffer,
+        )
+    return mic, stream
+
+
+def startup_voice(
+    *,
+    calibrate_duration_s: float = 4.0,
+    download_oww_models: bool = False,
+    start_vad_thread: bool = True,
+    noise_floor: audio_pipeline.AdaptiveNoiseFloor | None = None,
+) -> dict:
+    """Explicit voice startup: opens mic, loads VAD + wake word, calibrates room, starts VAD thread."""
+    global vad_thread, _voice_started, noise_floor_tracker
+    timings_ms: dict[str, float] = {}
+    t_total = time.perf_counter()
+
+    if download_oww_models:
+        try:
+            openwakeword.utils.download_models()
+        except Exception as e:
+            print(f"[wake] model download skipped: {e}")
+
+    t0 = time.perf_counter()
+    _open_mic_stream()
+    timings_ms["mic_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+    t0 = time.perf_counter()
+    _load_vad_model()
+    timings_ms["vad_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+    t0 = time.perf_counter()
+    _load_wake_model()
+    timings_ms["wake_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+    if noise_floor is not None:
+        noise_floor_tracker = noise_floor
+
+    t0 = time.perf_counter()
+    sig = audio_pipeline.get_input_device_signature(mic)
+    floor_val = noise_floor_tracker.calibrate_room(
+        stream,
+        vad_model,
+        duration_s=calibrate_duration_s,
+        device_signature=sig,
+    )
+    timings_ms["calibrate_ms"] = round((time.perf_counter() - t0) * 1000, 1)
+
+    if start_vad_thread and (vad_thread is None or not vad_thread.is_alive()):
+        _vad_stop_event.clear()
+        vad_thread = threading.Thread(target=_vad_listener, daemon=True)
+        vad_thread.start()
+
+    _voice_started = True
+    timings_ms["total_ms"] = round((time.perf_counter() - t_total) * 1000, 1)
+    return {
+        "wake_model_loaded": oww_model is not None,
+        "wake_key": _WAKE_KEY,
+        "vad_loaded": vad_model is not None,
+        "mic_opened": stream is not None,
+        "noise_floor": floor_val,
+        "device_signature": sig,
+        "timings_ms": timings_ms,
+    }
+
+
+def shutdown_voice() -> None:
+    """Cleanly stop VAD listener, mic stream, and PyAudio instance."""
+    global mic, stream, _voice_started
+    _vad_stop_event.set()
+    try:
+        if stream is not None:
+            stream.stop_stream()
+            stream.close()
+    except Exception:
+        pass
+    stream = None
+    try:
+        if mic is not None:
+            mic.terminate()
+    except Exception:
+        pass
+    mic = None
+    _voice_started = False
 
 
 # ── Session state ─────────────────────────────────────────────────────────────
@@ -526,8 +644,6 @@ try:
 except Exception as e:
     print(f"[BOOT] features: check failed ({e.__class__.__name__})")
 
-print("Listening for 'Akira'...")
-
 
 # ── Audio utilities ───────────────────────────────────────────────────────────
 
@@ -537,8 +653,8 @@ def record_command(
     silence_cutoff_ms: int = 1100,
     max_duration_s: float = 15.0,
 ) -> np.ndarray | None:
-    """Record user command using energy-aware Silero VAD voice activity detection,
-    speech bandpass filtering (80Hz - 7500Hz), and 250ms voice boundary padding.
+    """Record user command using adaptive Silero VAD voice activity detection,
+    speech bandpass filtering (80Hz - 7500Hz), and 400ms voice boundary padding.
     Waits for 1.1s silence after user finishes speaking before execution.
     """
     return audio_pipeline.record_command_vad(
@@ -549,11 +665,12 @@ def record_command(
         max_duration_s=max_duration_s,
         silence_cutoff_ms=silence_cutoff_ms,
         initial_timeout_s=initial_timeout_s,
+        noise_floor=noise_floor_tracker,
+        media_playing_fn=audio_pipeline.is_media_playing,
     )
 
 
-
-_local_whisper_model = None
+_local_whisper_models: dict[str, object] = {}
 _stt_notice_shown = False
 
 
@@ -577,45 +694,71 @@ def _show_stt_notice_once() -> None:
     print("[PRIVACY NOTICE] To run speech transcription purely locally on device, set AKIRA_STT_CLOUD=0.")
 
 
-def _get_local_whisper_model():
-    """Lazy load local openai-whisper model (base.en)."""
-    global _local_whisper_model
-    if _local_whisper_model is None:
+def _get_local_whisper_model(model_name: str | None = None):
+    """Lazy load local multilingual openai-whisper model on CPU (default: 'base')."""
+    name = (model_name or os.environ.get("AKIRA_LOCAL_WHISPER_MODEL", "base")).strip() or "base"
+    if name not in _local_whisper_models:
         import whisper
-        _local_whisper_model = whisper.load_model("base.en")
-    return _local_whisper_model
+        try:
+            _local_whisper_models[name] = whisper.load_model(name, device="cpu")
+        except TypeError:
+            _local_whisper_models[name] = whisper.load_model(name)
+    return _local_whisper_models[name]
 
 
-def _transcribe_local(wav_path: str) -> str:
-    """Transcribe audio file locally using openai-whisper."""
-    model = _get_local_whisper_model()
-    res = model.transcribe(wav_path, language="en", fp16=False)
+def _normalize_audio_f32(audio) -> np.ndarray:
+    """Convert raw PCM int16/float array to mono float32 in [-1.0, 1.0]."""
+    arr = np.asarray(audio, dtype=np.float32)
+    if arr.ndim > 1:
+        arr = np.mean(arr, axis=1).astype(np.float32)
+    if arr.size > 0 and float(np.max(np.abs(arr))) > 1.5:
+        arr = (arr / 32768.0).astype(np.float32)
+    return arr
+
+
+def _transcribe_local(audio_or_path, model_name: str | None = None) -> str:
+    """Transcribe in-memory audio (zero files written) or path locally on CPU.
+
+    Uses multilingual Whisper without locking language='en' so both English and
+    Hinglish commands transcribe cleanly.
+    """
+    model = _get_local_whisper_model(model_name=model_name)
+    if isinstance(audio_or_path, (str, os.PathLike)):
+        audio_data, _sr = sf.read(str(audio_or_path), dtype="float32")
+        audio_f32 = _normalize_audio_f32(audio_data)
+    else:
+        audio_f32 = _normalize_audio_f32(audio_or_path)
+    res = model.transcribe(audio_f32, fp16=False, task="transcribe")
     raw = (res.get("text") or "").strip()
     return audio_pipeline.clean_transcription_text(raw)
 
 
 def transcribe_command(audio: np.ndarray) -> str:
-    """Transcribe voice audio via Groq Whisper or local Whisper fallback."""
+    """Transcribe voice audio: local multilingual Whisper on CPU by default (zero saved audio).
+
+    Cloud Groq Whisper runs only when the user opts in with AKIRA_STT_CLOUD=1.
+    """
     if audio is None or len(audio) < 1600:  # < 0.1s
         return ""
+
+    stt_cloud_env = os.environ.get("AKIRA_STT_CLOUD", "0").strip().lower()
+    cloud_enabled = stt_cloud_env in ("1", "true", "yes", "on")
+
+    if not cloud_enabled:
+        try:
+            return _transcribe_local(audio)
+        except Exception as e:
+            print(f"[stt] Local whisper failed: {e}")
+            speak_and_wait("Speech transcription is unavailable right now.")
+            return ""
+
+    # Opt-in Cloud STT via Groq (Groq multipart upload requires a transient WAV handle)
     with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
         temp_path = f.name
     sf.write(temp_path, audio, 16000)
     wav_size = os.path.getsize(temp_path) if os.path.exists(temp_path) else 0
 
-    stt_cloud_env = os.environ.get("AKIRA_STT_CLOUD", "1").strip().lower()
-    cloud_enabled = stt_cloud_env not in ("0", "false", "no", "off")
-
     try:
-        if not cloud_enabled:
-            try:
-                return _transcribe_local(temp_path)
-            except Exception as e:
-                print(f"[stt] Local whisper failed: {e}")
-                speak_and_wait("Speech transcription is unavailable right now.")
-                return ""
-
-        # Cloud STT via Groq
         _show_stt_notice_once()
         import egress
         egress.check(
@@ -627,6 +770,8 @@ def transcribe_command(audio: np.ndarray) -> str:
             byte_count=wav_size,
         )
         try:
+            if groq_client is None:
+                raise RuntimeError("GROQ_API_KEY / SPEECH_API_KEY is not set")
             with open(temp_path, "rb") as f:
                 result = groq_client.audio.transcriptions.create(
                     model="whisper-large-v3",
@@ -640,7 +785,7 @@ def transcribe_command(audio: np.ndarray) -> str:
         except Exception as groq_err:
             print(f"[stt] Groq whisper failed ({groq_err}), attempting local fallback...")
             try:
-                return _transcribe_local(temp_path)
+                return _transcribe_local(audio)
             except Exception as local_err:
                 print(f"[stt] Local fallback also failed: {local_err}")
                 speak_and_wait("Speech transcription is unavailable right now.")
@@ -653,7 +798,7 @@ def transcribe_command(audio: np.ndarray) -> str:
 
 
 def flush_stream() -> None:
-    if not user_speaking.is_set():
+    if not user_speaking.is_set() and stream is not None:
         try:
             available = stream.get_read_available()
             if available > 0:
@@ -665,21 +810,17 @@ def flush_stream() -> None:
 # ── VAD barge-in listener ─────────────────────────────────────────────────────
 
 def _vad_listener() -> None:
-    """Daemon thread: runs VAD while Akira is speaking to detect barge-in.
-    
-    Acoustic Echo Cancellation (AEC) & Multi-Frame Confirmation:
-    Akira must NOT hear or act on its own voice output. Single 32ms frames can
-    experience acoustic micro-fluctuations or boundary clicks. To guarantee 0
-    false positives, genuine user barge-in requires persistence across at least
-    3 consecutive speech frames (~96ms). On confirmation, Akira's speech is
-    instantly halted and all buffered user speech frames are retained.
-    """
+    """Daemon thread: runs VAD while Akira is speaking to detect barge-in."""
     consecutive_user_frames = 0
     pending_user_chunks: list[np.ndarray] = []
 
-    while True:
-        if akira_speaking:
-            chunk = stream.read(512, exception_on_overflow=False)
+    while not _vad_stop_event.is_set():
+        if akira_speaking and stream is not None and vad_model is not None:
+            try:
+                chunk = stream.read(512, exception_on_overflow=False)
+            except Exception:
+                time.sleep(0.02)
+                continue
             # Demo protection: never interrupt Akira's speech via VAD barge-in
             if os.environ.get("AKIRA_DISABLE_VAD_INTERRUPT", "true").strip().lower() in ("true", "1", "yes"):
                 consecutive_user_frames = 0
@@ -692,16 +833,13 @@ def _vad_listener() -> None:
             if confidence > 0.4:
                 audio_f_np = audio_np.astype(np.float32) / 32768.0
                 if claude_handler.is_speaker_echo(audio_f_np):
-                    # Pure speaker bleed from Akira's own voice — reset counter and discard
                     consecutive_user_frames = 0
                     pending_user_chunks.clear()
                     continue
 
-                # Potential user speech detected
                 consecutive_user_frames += 1
                 pending_user_chunks.append(audio_np.astype(np.float32))
 
-                # Multi-frame confirmation: require 4 consecutive speech frames (~128ms)
                 if consecutive_user_frames >= 4:
                     if not user_speaking.is_set():
                         print("[barge-in] User interruption confirmed (4-frame debounce). Halting Akira's speech...")
@@ -717,11 +855,7 @@ def _vad_listener() -> None:
         else:
             consecutive_user_frames = 0
             pending_user_chunks.clear()
-            time.sleep(0.01)
-
-
-vad_thread = threading.Thread(target=_vad_listener, daemon=True)
-vad_thread.start()
+            time.sleep(0.02)
 
 
 def speak_and_wait(text: str, private: bool = False) -> None:
@@ -2028,6 +2162,14 @@ def _process_command(text: str, inject_context: bool = False) -> bool:
 
 if __name__ == "__main__":
     _init_avatar()
+    try:
+        startup_info = startup_voice(calibrate_duration_s=4.0, download_oww_models=True, start_vad_thread=True)
+    except Exception as _boot_err:
+        print(f"[voice] Startup failed: {_boot_err}")
+        _cleanup_avatar()
+        sys.exit(1)
+
+    print("Listening for 'Akira'...")
     # Note: Browser is NOT pre-warmed on startup to keep cold-start lightweight and instant.
     # Browser launches/attaches lazily on the first browser action.
     try:
@@ -2041,9 +2183,29 @@ if __name__ == "__main__":
         ).start()
     except Exception as _idx_err:
         print(f"[file_index] Background init warning: {_idx_err}")
+
+    _last_mic_check = time.time()
     while True:
         try:
             current_time = time.time()
+
+            # Periodically check if the default microphone changed; recalibrate room if so
+            if (current_time - _last_mic_check) >= 2.0:
+                _last_mic_check = current_time
+                cur_sig = audio_pipeline.get_input_device_signature(mic)
+                if noise_floor_tracker.check_mic_changed(cur_sig):
+                    print("[voice] Microphone changed — recalibrating room noise floor...")
+                    try:
+                        if stream is not None:
+                            stream.stop_stream()
+                            stream.close()
+                    except Exception:
+                        pass
+                    stream = None
+                    _open_mic_stream()
+                    noise_floor_tracker.calibrate_room(
+                        stream, vad_model, duration_s=4.0, device_signature=cur_sig
+                    )
 
             # ── Active session ────────────────────────────────────────────
             if session_active and (current_time - session_start_time) < SESSION_TIMEOUT:
@@ -2122,56 +2284,48 @@ if __name__ == "__main__":
                     _end_session()
                 session_active = False
 
-                # Interrupt-on-completion. This branch polls every ~80ms, so a task
-                # that finishes while Akira is idle gets announced essentially the
-                # moment it finishes, with no wake word needed.
-                #
-                # Idle is the ONLY point where speaking unprompted is safe: during a
-                # turn the mic is actively recording, so speaking there would put
-                # Akira's own voice into the transcription. Anything that completes
-                # mid-turn is announced by handle_response instead.
                 if background_tasks.has_announcements() and not user_speaking.is_set():
                     if _announce_background():
-                        # Akira's own voice just went into an open mic. Drop it and
-                        # reset the detector so it cannot self-trigger the wake word.
                         flush_stream()
                         if oww_model:
                             oww_model.reset()
                         last_activation_time = time.time()
                         continue
 
+                # Ignore audio while Akira is speaking
+                if akira_speaking:
+                    flush_stream()
+                    time.sleep(0.02)
+                    continue
+
                 chunk    = stream.read(1280, exception_on_overflow=False)
                 audio_np = np.frombuffer(chunk, dtype=np.int16)
-                # Look the score up by the model's real key. Positional access
-                # returned whichever model the dict happened to order first.
+                # Wake word ALWAYS stays enabled even when media is playing
                 scores   = oww_model.predict(audio_np) if oww_model else {}
                 score    = max(scores.values()) if scores else 0.0
 
                 if WAKE_DEBUG:
-                    # Peak amplitude proves the mic is actually delivering audio —
-                    # a flat 0 here means the input device is wrong or muted, which
-                    # looks identical to "wake word not working" from the outside.
                     peak = int(np.abs(audio_np).max()) if audio_np.size else 0
-                    print(f"[wake] score={score:.3f} peak={peak:5d} "
+                    print(f"[wake] score={score:.3f} peak={peak:5d} floor={noise_floor_tracker.current_floor:.1f} "
                           f"keys={list(scores)}")
 
                 current_time = time.time()
                 triggered = score > WAKE_THRESHOLD and (current_time - last_activation_time) > COOLDOWN_TIME
-                if triggered and vad_model is not None and len(audio_np) >= 512:
-                    # Guard against non-speech impulses (door slams, desk claps, sharp clicks) falsely triggering wake word
+                last_vad_conf = 0.0
+                if vad_model is not None and len(audio_np) >= 512:
                     last_512 = audio_np[-512:].astype(np.float32) / 32768.0
                     with torch.no_grad():
-                        impulse_vad = vad_model(torch.from_numpy(last_512).float(), 16000).item()
-                    if impulse_vad < 0.20:
+                        last_vad_conf = float(vad_model(torch.from_numpy(last_512).float(), 16000).item())
+                if triggered and vad_model is not None and len(audio_np) >= 512:
+                    if last_vad_conf < 0.20:
                         if WAKE_DEBUG:
-                            print(f"[wake] suppressed non-speech impulse trigger (score={score:.3f}, vad={impulse_vad:.2f})")
+                            print(f"[wake] suppressed non-speech impulse trigger (score={score:.3f}, vad={last_vad_conf:.2f})")
                         triggered = False
 
                 # If no custom wake model exists, fallback to VAD speech activity trigger
                 if not triggered and oww_model is None and (current_time - last_activation_time) > COOLDOWN_TIME:
                     if vad_model is not None and len(audio_np) > 0:
                         vad_combined = np.concatenate([vad_rem_buffer, audio_np]) if len(vad_rem_buffer) > 0 else audio_np
-                        # Silero VAD strictly requires exactly 512 samples at 16kHz
                         while len(vad_combined) >= 512:
                             sub_chunk = vad_combined[:512]
                             vad_combined = vad_combined[512:]
@@ -2191,6 +2345,17 @@ if __name__ == "__main__":
                                     _vad_error_warned = True
                                 break
                         vad_rem_buffer = vad_combined if not triggered else np.array([], dtype=np.int16)
+
+                # Update room noise floor ONLY from silent non-speech audio, pausing during media or Akira speech
+                if not triggered and audio_np.size > 0:
+                    chunk_rms = float(np.sqrt(np.mean(audio_np.astype(np.float32) ** 2)))
+                    media_active = audio_pipeline.is_media_playing()
+                    noise_floor_tracker.update_silent(
+                        chunk_rms,
+                        last_vad_conf,
+                        akira_speaking=akira_speaking,
+                        media_playing=media_active,
+                    )
 
                 if triggered:
                     vad_rem_buffer = np.array([], dtype=np.int16)
@@ -2218,6 +2383,7 @@ if __name__ == "__main__":
 
         except KeyboardInterrupt:
             print("\nShutting down Akira.")
+            shutdown_voice()
             _cleanup_avatar()
             break
         except Exception as e:
@@ -2226,4 +2392,5 @@ if __name__ == "__main__":
             time.sleep(1.0)
             continue
 
+    shutdown_voice()
     _cleanup_avatar()

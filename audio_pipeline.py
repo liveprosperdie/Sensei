@@ -17,12 +17,181 @@ import numpy as np
 import torch
 from scipy import signal
 
+from calibrate_mic import compute_rms_int16
+
 # Bandpass filter design: 80 Hz to 7500 Hz at 16 kHz sampling rate
 _FS = 16000
 _NYQ = 0.5 * _FS
 _LOWCUT = 80.0 / _NYQ
 _HIGHCUT = min(7500.0 / _NYQ, 0.999)
 _BANDPASS_SOS = signal.butter(4, [_LOWCUT, _HIGHCUT], btype="bandpass", output="sos")
+
+
+def is_media_playing() -> bool:
+    """Return True if another process on Windows is currently outputting audio.
+
+    Used strictly to pause adaptive noise-floor learning during music/video playback.
+    Must NOT disable wake word or VAD detection. Never raises on headless/non-COM envs.
+    """
+    try:
+        from pycaw.pycaw import AudioUtilities, IAudioMeterInformation
+        from comtypes import CLSCTX_ALL
+    except Exception:
+        return False
+
+    own_pid = os.getpid()
+    try:
+        sessions = AudioUtilities.GetAllSessions()
+    except Exception:
+        return False
+
+    for session in sessions or ():
+        try:
+            if getattr(session, "State", None) != 1:  # AudioSessionStateActive == 1
+                continue
+            proc = getattr(session, "Process", None)
+            if proc is not None and getattr(proc, "pid", None) == own_pid:
+                continue
+            ctl = getattr(session, "_ctl", None)
+            if ctl is None:
+                continue
+            meter = ctl.QueryInterface(IAudioMeterInformation)
+            if float(meter.GetPeakValue()) > 1e-4:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def get_input_device_signature(pyaudio_instance) -> tuple[int, str, float] | None:
+    """Return a lightweight fingerprint for the active default input device."""
+    if pyaudio_instance is None:
+        return None
+    try:
+        info = pyaudio_instance.get_default_input_device_info()
+        return (
+            int(info.get("index", -1)),
+            str(info.get("name", "")).strip(),
+            float(info.get("defaultSampleRate", 16000)),
+        )
+    except Exception:
+        return None
+
+
+class AdaptiveNoiseFloor:
+    """Bounded, speech-filtered ambient noise floor tracker (separate from WAKE_THRESHOLD).
+
+    - Startup: samples 3-5 s while showing "Getting used to your room", skipping VAD speech frames.
+    - Runtime: updates gradually via EMA ONLY from silent, non-speech frames when neither Akira
+      is speaking nor external media is playing.
+    - Bounds: clamped within [min_floor, max_floor].
+    - Hot-swap: detects default mic changes to trigger recalibration.
+    """
+
+    def __init__(
+        self,
+        min_floor: float = 50.0,
+        max_floor: float = 1200.0,
+        initial_floor: float | None = None,
+        alpha: float = 0.05,
+        speech_vad_threshold: float = 0.35,
+    ):
+        self.min_floor = float(min_floor)
+        self.max_floor = float(max(max_floor, min_floor))
+        base = float(initial_floor) if initial_floor is not None else float(
+            os.environ.get("MIC_ENERGY_THRESHOLD", "120.0")
+        )
+        self.current_floor = self._clamp(base)
+        self.alpha = float(max(0.001, min(alpha, 0.5)))
+        self.speech_vad_threshold = float(speech_vad_threshold)
+        self.device_signature: tuple[int, str, float] | None = None
+        self.last_calibrated_at: float = 0.0
+        self.last_ambient_rms: float = 0.0
+
+    def _clamp(self, value: float) -> float:
+        return float(max(self.min_floor, min(self.max_floor, value)))
+
+    def calibrate_room(
+        self,
+        stream,
+        vad_model,
+        *,
+        duration_s: float = 4.0,
+        fs: int = 16000,
+        device_signature: tuple[int, str, float] | None = None,
+        print_fn=print,
+    ) -> float:
+        """Sample 3-5s of room audio in memory, skipping any VAD speech frames."""
+        clamped_s = max(3.0, min(5.0, float(duration_s)))
+        frame_size = 512
+        total_frames = max(1, int(clamped_s * fs / frame_size))
+        print_fn("Getting used to your room...")
+
+        silent_rms: list[float] = []
+        skipped_speech = 0
+        for _ in range(total_frames):
+            try:
+                chunk_bytes = stream.read(frame_size, exception_on_overflow=False)
+            except Exception:
+                break
+            audio_int16 = np.frombuffer(chunk_bytes, dtype=np.int16)
+            if audio_int16.size == 0:
+                continue
+            rms = compute_rms_int16(audio_int16)
+            conf = 0.0
+            if vad_model is not None and len(audio_int16) >= frame_size:
+                audio_f = audio_int16[:frame_size].astype(np.float32) / 32768.0
+                with torch.no_grad():
+                    conf = float(vad_model(torch.from_numpy(audio_f).float(), fs).item())
+            if conf >= self.speech_vad_threshold:
+                skipped_speech += 1
+                continue
+            silent_rms.append(rms)
+
+        if silent_rms:
+            ambient = float(np.median(silent_rms))
+            self.last_ambient_rms = ambient
+            self.current_floor = self._clamp(ambient * 1.6 + 35.0)
+        if device_signature is not None:
+            self.device_signature = device_signature
+        self.last_calibrated_at = time.time()
+        print_fn(
+            f"[noise_floor] calibrated floor={self.current_floor:.1f} "
+            f"(ambient_median={self.last_ambient_rms:.1f}, silent_frames={len(silent_rms)}, skipped_speech={skipped_speech})"
+        )
+        return self.current_floor
+
+    def update_silent(
+        self,
+        rms: float,
+        vad_conf: float,
+        *,
+        akira_speaking: bool = False,
+        media_playing: bool = False,
+    ) -> bool:
+        """Gradually update noise floor from silent non-speech audio only."""
+        if akira_speaking or media_playing:
+            return False
+        if vad_conf >= self.speech_vad_threshold:
+            return False
+        target = self._clamp(float(rms) * 1.6 + 35.0)
+        # Bound per-step movement to keep gradual transitions even if a single frame spikes
+        step = self.alpha * (target - self.current_floor)
+        max_step = max(2.0, (self.max_floor - self.min_floor) * 0.02)
+        if abs(step) > max_step:
+            step = max_step if step > 0 else -max_step
+        self.current_floor = self._clamp(self.current_floor + step)
+        self.last_ambient_rms = float(rms)
+        return True
+
+    def check_mic_changed(self, current_signature: tuple[int, str, float] | None) -> bool:
+        """Return True when the active input device changed since last calibration."""
+        if current_signature is None:
+            return False
+        if self.device_signature is None:
+            self.device_signature = current_signature
+            return False
+        return current_signature != self.device_signature
 
 
 def apply_voice_bandpass(audio: np.ndarray) -> np.ndarray:
@@ -109,18 +278,22 @@ def record_command_vad(
     max_duration_s: float = 12.0,
     silence_cutoff_ms: int = 1100,
     initial_timeout_s: float = 3.5,
+    noise_floor: AdaptiveNoiseFloor | None = None,
+    media_playing_fn=None,
 ) -> np.ndarray | None:
     """Record command from PyAudio stream using energy-aware Silero VAD speech tracking.
     
     1. Pre-roll ring buffer (~384ms = 12 frames) captures the opening consonant of the user's speech.
-    2. Speech onset checks both Silero VAD confidence and mic energy threshold against background noise.
+    2. Speech onset checks both Silero VAD confidence and adaptive noise floor threshold.
     3. Recording ends automatically only after silence_cutoff_ms (~1.1s) of consecutive silence once user finishes.
-    4. Applies bandpass filtering (80-7500Hz) and wide voice boundary padding (250ms).
+    4. Applies bandpass filtering (80-7500Hz) and wide voice boundary padding (400ms).
     """
     frame_size = 512  # 32ms at 16kHz
-    bytes_per_frame = frame_size * 2  # 16-bit PCM
-
-    energy_threshold = float(os.environ.get("MIC_ENERGY_THRESHOLD", "120.0"))
+    energy_threshold = (
+        float(noise_floor.current_floor)
+        if noise_floor is not None
+        else float(os.environ.get("MIC_ENERGY_THRESHOLD", "120.0"))
+    )
     max_frames = int(max_duration_s * fs / frame_size)
     silence_frames_threshold = max(int(silence_cutoff_ms * fs / (1000 * frame_size)), 25)
     initial_timeout_frames = int(initial_timeout_s * fs / frame_size)
@@ -181,6 +354,10 @@ def record_command_vad(
 
         if not speech_detected:
             ambient_rms_list.append(chunk_rms)
+            if noise_floor is not None:
+                media_active = bool(media_playing_fn()) if callable(media_playing_fn) else False
+                noise_floor.update_silent(chunk_rms, conf, akira_speaking=False, media_playing=media_active)
+                energy_threshold = float(noise_floor.current_floor)
             pre_roll_buffer.append(audio_float)
             if len(pre_roll_buffer) > pre_roll_maxlen:
                 pre_roll_buffer.pop(0)

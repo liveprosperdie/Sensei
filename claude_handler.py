@@ -2501,6 +2501,8 @@ def summarize_text(text: str, filename: str = "") -> str:
 
 _kokoro_pipeline = None
 _kokoro_failed = False
+_kokoro_last_error: str = ""
+_KOKORO_DEFAULT_VOICE = "af_heart"
 
 # Reference to currently playing output audio for Acoustic Echo Cancellation (AEC)
 _current_tts_audio: np.ndarray | None = None
@@ -2508,22 +2510,31 @@ _current_tts_audio_16k: np.ndarray | None = None
 _current_tts_fs: int = 24000
 _playback_start_time: float = 0.0
 _current_tts_lock = threading.Lock()
-_kokoro_pipeline = None
-_kokoro_failed = False
 _tts_stop_event = threading.Event()
+_last_tts_metrics: dict[str, object] = {}
+
+
+def _is_cloud_tts_enabled() -> bool:
+    """edge_tts stays OFF unless the user explicitly opts in via AKIRA_TTS_CLOUD=1."""
+    return os.environ.get("AKIRA_TTS_CLOUD", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def _get_kokoro_pipeline():
-    global _kokoro_pipeline, _kokoro_failed
+    global _kokoro_pipeline, _kokoro_failed, _kokoro_last_error
     if _kokoro_failed:
         return None
     if _kokoro_pipeline is None:
         try:
             from kokoro import KPipeline
-            _kokoro_pipeline = KPipeline(lang_code='a')
-            print("[TTS] Kokoro 82M initialized successfully.")
+            try:
+                _kokoro_pipeline = KPipeline(lang_code='a', device='cpu')
+            except TypeError:
+                _kokoro_pipeline = KPipeline(lang_code='a')
+            _kokoro_last_error = ""
+            print("[TTS] Kokoro 82M initialized on CPU.")
         except Exception as e:
-            print(f"[TTS] Kokoro 82M initialization skipped/failed ({e}) — fallback to pyttsx3.")
+            _kokoro_last_error = f"{type(e).__name__}: {e}"
+            print(f"[TTS] Kokoro 82M unavailable/failed ({_kokoro_last_error}) — will use local pyttsx3 fallback.")
             _kokoro_failed = True
             return None
     return _kokoro_pipeline
@@ -2616,17 +2627,19 @@ _prepped_tts_lock = threading.Lock()
 
 
 def prepare_tts(text: str) -> None:
-    """Non-blocking background pre-synthesis of TTS audio to hide synthesis latency behind GUARD."""
+    """Non-blocking background pre-synthesis when opt-in cloud TTS (AKIRA_TTS_CLOUD=1) is active."""
+    if not _is_cloud_tts_enabled():
+        return None
     if not text or not text.strip():
-        return
+        return None
     import llm_json
     clean = llm_json.extract_spoken_text(text)
     if not clean or not clean.strip():
-        return
+        return None
 
     def _worker():
         try:
-            import edge_tts, asyncio, tempfile, os
+            import edge_tts, asyncio, tempfile
             import soundfile as sf, scipy.signal
             import numpy as np
 
@@ -2659,12 +2672,54 @@ def prepare_tts(text: str) -> None:
     threading.Thread(target=_worker, name="tts_pre_synth", daemon=True).start()
 
 
-def speak(text: str, private: bool = False) -> None:
-    """Fast, low-latency TTS pipeline (sub-2s responses) with pyttsx3 fallback.
+def _prepare_16k_reference(data: np.ndarray, fs: int) -> np.ndarray:
+    """Return mono float32 16kHz audio for Acoustic Echo Cancellation."""
+    import scipy.signal
+    data_mono = np.mean(data, axis=1).astype(np.float32) if data.ndim > 1 else data.astype(np.float32)
+    if fs != 16000:
+        return scipy.signal.resample_poly(data_mono, 16000, fs).astype(np.float32)
+    return data_mono
 
-    private=True (replies built from local memory) never touches edge_tts: the
-    text is synthesized by the local pyttsx3 engine only."""
+
+def _play_tts_buffer(data: np.ndarray, fs: int, *, data_16k: np.ndarray | None = None,
+                     on_playback_start=None, interrupt_label: str = "TTS") -> None:
+    """Play synthesized audio via sounddevice while maintaining AEC state and barge-in."""
     global _current_tts_audio, _current_tts_audio_16k, _current_tts_fs, _playback_start_time
+    import sounddevice as sd
+
+    ref_16k = data_16k if data_16k is not None else _prepare_16k_reference(data, fs)
+    with _current_tts_lock:
+        _current_tts_audio = data.astype(np.float32)
+        _current_tts_audio_16k = ref_16k
+        _current_tts_fs = fs
+
+    try:
+        with _tts_engine_lock:
+            if not _tts_stop_event.is_set():
+                with _current_tts_lock:
+                    _playback_start_time = time.time()
+                if callable(on_playback_start):
+                    on_playback_start()
+                sd.play(data, fs)
+                while not _tts_stop_event.is_set():
+                    stream_obj = sd.get_stream()
+                    if stream_obj is None or not stream_obj.active:
+                        break
+                    time.sleep(0.01)
+                if _tts_stop_event.is_set():
+                    sd.stop()
+                    print(f"[TTS] {interrupt_label} interrupted by user barge-in.")
+    finally:
+        with _current_tts_lock:
+            _current_tts_audio = None
+            _current_tts_audio_16k = None
+
+
+def speak(text: str, private: bool = False) -> None:
+    """Speak text locally on CPU (Kokoro default -> pyttsx3 fallback).
+
+    edge_tts stays OFF unless AKIRA_TTS_CLOUD=1 and private is False.
+    """
     if not text or not text.strip():
         return
 
@@ -2674,152 +2729,124 @@ def speak(text: str, private: bool = False) -> None:
         return
 
     _tts_stop_event.clear()
+    t_start = time.perf_counter()
 
-    # Check pre-synthesized cache first (prepared concurrently with GUARD)
-    prepped = None
-    with _prepped_tts_lock:
-        if text.strip() in _prepped_tts_cache:
-            prepped = _prepped_tts_cache.pop(text.strip())
+    def _record_metrics(engine: str, voice: str, ttfa_ms: float | None = None) -> None:
+        _last_tts_metrics.clear()
+        _last_tts_metrics.update({
+            "engine": engine,
+            "voice": voice,
+            "ttfa_ms": round(ttfa_ms if ttfa_ms is not None else (time.perf_counter() - t_start) * 1000, 1),
+            "total_ms": round((time.perf_counter() - t_start) * 1000, 1),
+            "locality": "CLOUD" if engine == "edge_tts" else "LOCAL",
+        })
 
-    if prepped and not private:
-        try:
-            import sounddevice as sd
-            data, fs, data_16k = prepped
-            with _current_tts_lock:
-                _current_tts_audio = data.astype(np.float32)
-                _current_tts_audio_16k = data_16k
-                _current_tts_fs = fs
-
-            with _tts_engine_lock:
-                if not _tts_stop_event.is_set():
-                    with _current_tts_lock:
-                        _playback_start_time = time.time()
-                    sd.play(data, fs)
-                    while not _tts_stop_event.is_set():
-                        stream_obj = sd.get_stream()
-                        if stream_obj is None or not stream_obj.active:
-                            break
-                        time.sleep(0.01)
-                    if _tts_stop_event.is_set():
-                        sd.stop()
-                        print("[TTS] Playback interrupted by user barge-in.")
-            return
-        except Exception as _play_err:
-            pass
-
-    # 1. Fast Edge-TTS Neural Pipeline (~1.2s latency)
-    try:
-        if private:
-            raise RuntimeError("private reply: local TTS only")
-        import edge_tts, asyncio, tempfile, os
-        import soundfile as sf, sounddevice as sd
-        import scipy.signal
-
-        async def _synth():
-            comm = edge_tts.Communicate(text.strip(), "en-US-AvaNeural")
-            with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
-                tmp_p = f.name
-            await comm.save(tmp_p)
-            return tmp_p
-
-        tmp_path = asyncio.run(_synth())
-        data, fs = sf.read(tmp_path)
-
-        # Prepare 16kHz mono audio for acoustic echo cancellation matching mic sampling rate
-        if data.ndim > 1:
-            data_mono = np.mean(data, axis=1).astype(np.float32)
-        else:
-            data_mono = data.astype(np.float32)
-
-        if fs != 16000:
-            data_16k = scipy.signal.resample_poly(data_mono, 16000, fs).astype(np.float32)
-        else:
-            data_16k = data_mono
-
-        # Tag the current output audio reference so VAD can distinguish Akira's voice vs user
-        with _current_tts_lock:
-            _current_tts_audio = data.astype(np.float32)
-            _current_tts_audio_16k = data_16k
-            _current_tts_fs = fs
-
-        with _tts_engine_lock:
-            if not _tts_stop_event.is_set():
-                with _current_tts_lock:
-                    _playback_start_time = time.time()
-                sd.play(data, fs)
-                # Wait for playback, but allow early abort on user barge-in
-                while not _tts_stop_event.is_set():
-                    stream_obj = sd.get_stream()
-                    if stream_obj is None or not stream_obj.active:
-                        break
-                    time.sleep(0.01)
-                if _tts_stop_event.is_set():
-                    sd.stop()
-                    print("[TTS] Playback interrupted by user barge-in.")
-
-        with _current_tts_lock:
-            _current_tts_audio = None
-            _current_tts_audio_16k = None
-
-        try:
-            os.remove(tmp_path)
-        except Exception:
-            pass
-        return
-    except Exception as e:
-        print(f"[TTS] Fast neural engine fallback ({e}) — using local pyttsx3")
-
-    # 2. Local Instant SAPI5 pyttsx3 fallback (0ms latency) with full AEC & interruption
-    with _tts_engine_lock:
-        if pyttsx3 is not None and not _tts_stop_event.is_set():
-            import tempfile, soundfile as sf, sounddevice as sd, scipy.signal
-            engine = pyttsx3.init()
-            engine.setProperty("voice", _female_voice_id)
-            engine.setProperty("rate", 215)
-            engine.setProperty("volume", 0.9)
-
-            with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
-                tmp_wav = f.name
+    # 1. Opt-in cloud Edge-TTS (only when AKIRA_TTS_CLOUD=1 and not private)
+    if _is_cloud_tts_enabled() and not private:
+        prepped = None
+        with _prepped_tts_lock:
+            if text.strip() in _prepped_tts_cache:
+                prepped = _prepped_tts_cache.pop(text.strip())
+        if prepped:
             try:
-                engine.save_to_file(text, tmp_wav)
-                engine.runAndWait()
-                engine.stop()
+                data, fs, data_16k = prepped
+                ttfa_box = [None]
+                _play_tts_buffer(
+                    data, fs, data_16k=data_16k,
+                    on_playback_start=lambda: ttfa_box.__setitem__(0, (time.perf_counter() - t_start) * 1000),
+                    interrupt_label="Edge-TTS cache",
+                )
+                _record_metrics("edge_tts", "en-US-AvaNeural", ttfa_box[0])
+                return
+            except Exception:
+                pass
+        try:
+            import edge_tts, asyncio, tempfile
+            import soundfile as sf
 
-                data, fs = sf.read(tmp_wav)
-                if data.ndim > 1:
-                    data_mono = np.mean(data, axis=1).astype(np.float32)
-                else:
-                    data_mono = data.astype(np.float32)
-                if fs != 16000:
-                    data_16k = scipy.signal.resample_poly(data_mono, 16000, fs).astype(np.float32)
-                else:
-                    data_16k = data_mono
+            async def _synth():
+                comm = edge_tts.Communicate(text.strip(), "en-US-AvaNeural")
+                with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
+                    tmp_p = f.name
+                await comm.save(tmp_p)
+                return tmp_p
 
-                with _current_tts_lock:
-                    _current_tts_audio = data.astype(np.float32)
-                    _current_tts_audio_16k = data_16k
-                    _current_tts_fs = fs
-                    _playback_start_time = time.time()
-
-                if not _tts_stop_event.is_set():
-                    sd.play(data, fs)
-                    while not _tts_stop_event.is_set():
-                        stream_obj = sd.get_stream()
-                        if stream_obj is None or not stream_obj.active:
-                            break
-                        time.sleep(0.01)
-                    if _tts_stop_event.is_set():
-                        sd.stop()
-                        print("[TTS] pyttsx3 playback interrupted by user barge-in.")
-
-                with _current_tts_lock:
-                    _current_tts_audio = None
-                    _current_tts_audio_16k = None
+            tmp_path = asyncio.run(_synth())
+            try:
+                data, fs = sf.read(tmp_path)
             finally:
                 try:
-                    os.remove(tmp_wav)
+                    os.remove(tmp_path)
                 except Exception:
                     pass
+            ttfa_box = [None]
+            _play_tts_buffer(
+                data, fs,
+                on_playback_start=lambda: ttfa_box.__setitem__(0, (time.perf_counter() - t_start) * 1000),
+                interrupt_label="Edge-TTS",
+            )
+            _record_metrics("edge_tts", "en-US-AvaNeural", ttfa_box[0])
+            return
+        except Exception as e:
+            print(f"[TTS] Opt-in Edge-TTS failed ({e}) — trying local TTS")
+
+    # 2. Default: Local Kokoro 82M on CPU
+    kokoro_voice = (os.environ.get("AKIRA_KOKORO_VOICE") or _KOKORO_DEFAULT_VOICE).strip() or _KOKORO_DEFAULT_VOICE
+    pipeline = _get_kokoro_pipeline()
+    if pipeline is not None:
+        try:
+            chunks = []
+            for _gs, _ps, audio_chunk in pipeline(text.strip(), voice=kokoro_voice):
+                if _tts_stop_event.is_set():
+                    break
+                if audio_chunk is not None and len(audio_chunk) > 0:
+                    chunks.append(np.asarray(audio_chunk, dtype=np.float32))
+            if not chunks:
+                raise RuntimeError("Kokoro produced zero audio samples")
+            data = np.concatenate(chunks).astype(np.float32)
+            ttfa_box = [None]
+            _play_tts_buffer(
+                data, 24000,
+                on_playback_start=lambda: ttfa_box.__setitem__(0, (time.perf_counter() - t_start) * 1000),
+                interrupt_label="Kokoro",
+            )
+            _record_metrics("kokoro", kokoro_voice, ttfa_box[0])
+            return
+        except Exception as e:
+            print(f"[TTS] Kokoro failed during synthesis ({type(e).__name__}: {e}) — falling back to local pyttsx3.")
+    else:
+        reason = _kokoro_last_error or "Kokoro pipeline unavailable"
+        print(f"[TTS] Kokoro failed ({reason}) — falling back to local pyttsx3.")
+
+    # 3. Local SAPI5 pyttsx3 fallback
+    if pyttsx3 is not None and not _tts_stop_event.is_set():
+        import tempfile, soundfile as sf
+        engine = pyttsx3.init()
+        if _female_voice_id:
+            engine.setProperty("voice", _female_voice_id)
+        engine.setProperty("rate", 215)
+        engine.setProperty("volume", 0.9)
+
+        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
+            tmp_wav = f.name
+        try:
+            engine.save_to_file(text, tmp_wav)
+            engine.runAndWait()
+            engine.stop()
+            data, fs = sf.read(tmp_wav)
+        finally:
+            try:
+                os.remove(tmp_wav)
+            except Exception:
+                pass
+
+        ttfa_box = [None]
+        _play_tts_buffer(
+            data, fs,
+            on_playback_start=lambda: ttfa_box.__setitem__(0, (time.perf_counter() - t_start) * 1000),
+            interrupt_label="pyttsx3",
+        )
+        _record_metrics("pyttsx3", str(_female_voice_id or "default"), ttfa_box[0])
 
 
 def speak_async(text: str, on_done=None, private: bool = False) -> threading.Thread:
