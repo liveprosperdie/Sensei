@@ -3796,7 +3796,7 @@ def _check_protected_path(
         if block_startup and _is_startup_folder(cand):
             return f"Refusing to {action_label} Windows Startup folder path '{cand}'."
         if block_codebase and security_guard.is_codebase_path(cand):
-            return f"Refusing to {action_label} Akira's source code path '{cand}'."
+            return f"Refusing to {action_label} Akira's source code path '{cand}' — strictly not permitted."
     return None
 
 
