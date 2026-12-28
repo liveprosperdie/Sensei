@@ -166,6 +166,8 @@ def check_concurrency(failures: list[str]) -> None:
     delay = 0.4
     real_review = action_router.guard.review
     real_tier = action_router.tier
+    _saved_par = os.environ.get("AKIRA_GUARD_PARALLEL")
+    os.environ["AKIRA_GUARD_PARALLEL"] = "1"   # parallel is opt-in; default is serial
 
     def slow_review(action, parameter=None, **kw):
         time.sleep(delay)
@@ -206,6 +208,10 @@ def check_concurrency(failures: list[str]) -> None:
     finally:
         action_router.guard.review = real_review
         action_router.tier = real_tier
+        if _saved_par is None:
+            os.environ.pop("AKIRA_GUARD_PARALLEL", None)
+        else:
+            os.environ["AKIRA_GUARD_PARALLEL"] = _saved_par
 
 
 def check_fail_closed_thread(failures: list[str]) -> None:

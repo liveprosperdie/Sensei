@@ -3597,13 +3597,6 @@ def gmail_compose(action: str, parameter: str | None = None) -> dict:
     to, subject, body = parts[0].strip(), parts[1].strip(), parts[2].strip()
 
     if action == "generate":
-        # Pro-only: AI-authored email composition is a premium capability.
-        # The 'draft' action (user-dictated text) stays on Standard.
-        import tiers
-        if tiers.plan_for(tiers.Layer.SERVANT) != tiers.PRO:
-            return {"success": False, "speak": True,
-                    "message": "AI-generated email drafting is a Pro tier feature. "
-                               "You can still draft emails with your own text using 'draft'."}
         import egress
         import gemini_content
         gen = gemini_content.generate(

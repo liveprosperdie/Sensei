@@ -194,3 +194,34 @@ def test_never_loads_8b_server_in_either_mode(monkeypatch):
             status = hardware_gate.local_serving_status()
             assert status["can_serve_local"] is False
 
+
+def test_serial_guard_runs_before_execute_in_both_modes(monkeypatch):
+    import action_router
+    import guard
+
+    monkeypatch.delenv("AKIRA_GUARD_PARALLEL", raising=False)
+    for m in ("light", "heavy"):
+        monkeypatch.setenv("AKIRA_LOAD_MODE", m)
+        events = []
+
+        def fake_review(action, parameter=None, **kw):
+            events.append("guard")
+            return guard.Verdict(
+                decision=guard.ALLOW,
+                reasons=("ok",),
+                source="test",
+            )
+
+        def fake_execute():
+            events.append("execute")
+            return "done"
+
+        with patch.object(action_router.guard, "review", side_effect=fake_review), \
+             patch.object(action_router, "tier", return_value=action_router.Tier.A):
+            outcome = action_router.run_guarded(
+                {"action": "screenshot", "parameter": None}, fake_execute
+            )
+        assert outcome.verdict.allowed is True
+        assert outcome.raced is False, f"guard must run serially before execute in {m}"
+        assert events == ["guard", "execute"], f"unexpected order in {m}: {events}"
+

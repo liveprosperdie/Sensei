@@ -34,6 +34,7 @@ memory/*.vault
 memory/*.key
 *.procedures.key
 .procedures.key
+.env.backup
 
 # temporary office lock files & test artifacts
 ~$*

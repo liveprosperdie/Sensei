@@ -37,7 +37,6 @@ try:
     import llm_json
     import action_router
     import executor
-    import tiers
 except ImportError as e:
     print(f"Import error: {e}")
     sys.exit(1)
@@ -51,9 +50,10 @@ def main():
     print(" Type your command and press Enter (or 'quit' to exit).\n")
 
     try:
-        summary = tiers.summary()
-        print(f" [Tiers] Head: {summary['head']}")
-        print(f" [Tiers] Servant: {summary['servant']}\n")
+        import load_mode
+        lm = load_mode.summary()
+        print(f" [LoadMode] {lm['mode'].upper()} (override={lm['override']}) | voice={lm['voice_engine']} | indexing={lm['indexing']} | 8B={lm['local_8b']}")
+        print(f" [Safety] guard_parallel={lm['safety']['guard_parallel']} serial_gated=True reliability_gate={lm['safety']['reliability_gate']}\n")
     except Exception:
         pass
 

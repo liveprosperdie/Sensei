@@ -289,26 +289,11 @@ def check_shape() -> None:
           not hasattr(hg, "Unavailable"),
           "must reuse tiers' vocabulary, not fork a second Unavailable")
 
-    # tiers.py must remain importable and unbroken alongside this module: the
-    # gate is an input to the tier table, not a replacement for it.
-    #
-    # A MISSING THIRD-PARTY DEPENDENCY IS REPORTED AS SKIP, NOT FAIL. tiers.py
-    # imports servant_clients, which needs `requests`; in a bare sandbox that
-    # raises ModuleNotFoundError and says nothing about this module's
-    # correctness. Reporting it as a failure would train the reader to ignore a
-    # red line, which is how a real regression gets missed. Any OTHER exception
-    # is still a genuine failure and is reported as one.
-    try:
-        import tiers
-        check("shape/tiers-still-imports",
-              bool(tiers.plan_for(tiers.Layer.HEAD)),
-              "tiers.py must be unaffected by this module")
-    except ModuleNotFoundError as e:
-        RESULTS.append(("SKIP", "shape/tiers-still-imports", str(e)))
-        print(f"[SKIP] shape/tiers-still-imports — {e} "
-              f"(tiers' own dependency, unrelated to this gate)")
-    except Exception as e:                                    # noqa: BLE001
-        check("shape/tiers-still-imports", False, f"raised {e!r}")
+    # The gate must never start the 8B server in any load mode.
+    ok_start, msg_start = hg.attempt_start_server(ngl=16)
+    check("shape/8b-autostart-disabled",
+          ok_start is False and "disabled" in msg_start.lower(),
+          "attempt_start_server must refuse: Akira never loads the 8B")
 
 
 # ── 6. live probe of the real machine ────────────────────────────────────────

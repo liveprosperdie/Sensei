@@ -41,7 +41,6 @@ for _stale in (os.environ["AKIRA_QUOTA_FILE"],
 
 import akira_quota                                               # noqa: E402
 import gemini_head                                               # noqa: E402
-import tiers                                                     # noqa: E402
 
 RESULTS: list[tuple[str, str, str]] = []
 
@@ -177,38 +176,41 @@ def _corrupt_reads_zero() -> bool:
 # --------------------------------------------------------------------------
 def test_no_silent_escalation() -> None:
     import claude_handler as ch
-    saved_tier = os.environ.get("AKIRA_HEAD_TIER")
-    saved_key = os.environ.get("GROQ_API_KEY")
+    saved_prov = os.environ.get("AKIRA_HEAD_PROVIDER")
+    saved_keys = {k: os.environ.get(k) for k in ("GROQ_API_KEY", "GROQ_API_KEY_2", "SPEECH_API_KEY")}
     saved_esc = os.environ.get("AKIRA_HEAD_ESCALATE_ON_CAP")
+    saved_dis = os.environ.get("AKIRA_DISABLE_CLAUDE")
     try:
-        # Free tier selected, key missing -> must REFUSE, not become Claude.
-        os.environ["AKIRA_HEAD_TIER"] = "free"
-        os.environ.pop("GROQ_API_KEY", None)
+        # Default (no opt-in), keys missing -> must REFUSE, not become Claude.
+        os.environ.pop("AKIRA_HEAD_PROVIDER", None)
+        for k in saved_keys:
+            os.environ.pop(k, None)
         os.environ.pop("AKIRA_HEAD_ESCALATE_ON_CAP", None)
         provider, payload = ch._head_dispatch()
-        check("escalation/free-without-key-refuses",
+        check("escalation/no-key-refuses",
               provider == "refuse",
               f"got provider={provider!r} — 'claude' here would silently bill "
-              f"a user who explicitly chose the free tier")
+              f"a user who never opted in")
         check("escalation/refusal-explains-how-to-fix",
               provider == "refuse" and "GROQ_API_KEY" in str(payload),
               "a refusal the user cannot act on is just a dead end")
 
-        # Free tier + key present -> groq, still never claude.
+        # Key present -> groq, still never claude.
         os.environ["GROQ_API_KEY"] = "test-key-not-used-offline"
         provider, _ = ch._head_dispatch()
-        check("escalation/free-with-key-uses-groq",
+        check("escalation/with-key-uses-groq",
               provider == "groq", f"got {provider!r}")
 
-        # Paid tier -> claude, as configured.
-        os.environ["AKIRA_HEAD_TIER"] = "standard"
+        # Claude only on explicit opt-in.
+        os.environ["AKIRA_HEAD_PROVIDER"] = "claude"
+        os.environ["AKIRA_DISABLE_CLAUDE"] = "false"
         provider, _ = ch._head_dispatch()
-        check("escalation/standard-uses-claude",
+        check("escalation/explicit-opt-in-uses-claude",
               provider == "claude", f"got {provider!r}")
     finally:
-        for k, v in (("AKIRA_HEAD_TIER", saved_tier),
-                     ("GROQ_API_KEY", saved_key),
-                     ("AKIRA_HEAD_ESCALATE_ON_CAP", saved_esc)):
+        for k, v in list(saved_keys.items()) + [("AKIRA_HEAD_PROVIDER", saved_prov),
+                                                ("AKIRA_HEAD_ESCALATE_ON_CAP", saved_esc),
+                                                ("AKIRA_DISABLE_CLAUDE", saved_dis)]:
             if v is None:
                 os.environ.pop(k, None)
             else:
@@ -305,34 +307,26 @@ def test_readiness_is_offline() -> None:
 
 
 def test_tiers_integration() -> None:
+    """Groq head dispatch resolves from keys alone (no plan table)."""
+    import claude_handler as ch
+    saved = {k: os.environ.get(k) for k in ("GROQ_API_KEY", "GROQ_API_KEY_2", "SPEECH_API_KEY", "AKIRA_HEAD_PROVIDER")}
     try:
-        import tiers
-    except ModuleNotFoundError as e:
-        skip("tiers/free-head-live", f"{e} (tiers' own dep)")
-        return
-
-    saved = os.environ.get("GROQ_API_KEY")
-    try:
+        os.environ.pop("AKIRA_HEAD_PROVIDER", None)
         os.environ["GROQ_API_KEY"] = "x"
-        spec = tiers.head(tiers.FREE)
-        check("tiers/free-head-live", bool(spec),
-              "Free Head must resolve once the adapter and key exist")
-        check("tiers/free-head-is-groq",
-              getattr(spec, "provider", None) == "groq")
-        check("tiers/free-budget-is-zero-not-none",
-              getattr(spec, "daily_budget_usd", None) == 0.0,
-              "None means UNMETERED in this dataclass — the free tier is the "
-              "opposite of unmetered")
+        provider, _ = ch._head_dispatch()
+        check("head/groq-resolves-with-key", provider == "groq")
 
-        os.environ.pop("GROQ_API_KEY", None)
-        spec = tiers.head(tiers.FREE)
-        check("tiers/free-head-unavailable-without-key",
-              not spec, "missing config must report Unavailable, not a live spec")
+        for k in ("GROQ_API_KEY", "GROQ_API_KEY_2", "SPEECH_API_KEY"):
+            os.environ.pop(k, None)
+        provider, _ = ch._head_dispatch()
+        check("head/refuses-without-key", provider == "refuse",
+              "missing config must refuse, not silently pick a paid provider")
     finally:
-        if saved is None:
-            os.environ.pop("GROQ_API_KEY", None)
-        else:
-            os.environ["GROQ_API_KEY"] = saved
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
 
 def main() -> int:

@@ -1931,47 +1931,26 @@ def _route_groq(messages: list[dict], system_prompt: str, schema: dict):
 
 
 def _head_dispatch() -> tuple[str, object]:
-    """Which provider serves Head this turn: ("claude"|"gemini"|"groq"|"refuse", payload)."""
+    """Which provider serves Head this turn: ("claude"|"groq"|"refuse", payload).
+
+    No plan locks: Groq is the default head. Claude is used only when the user
+    explicitly opts in (AKIRA_HEAD_PROVIDER=claude and Claude not disabled).
+    """
     prov_env = (os.environ.get("AKIRA_HEAD_PROVIDER") or "").strip().lower()
-    if prov_env == "groq":
-        return "groq", None
-
-    try:
-        import tiers
-    except Exception as e:                                        # noqa: BLE001
-        print(f"[routing_call] tiers unavailable, using Claude: {e!r}")
+    if prov_env == "claude" and not _is_claude_off():
         return "claude", None
-
-    try:
-        plan = tiers.plan_for(tiers.Layer.HEAD)
-        if plan == "groq":
-            return "groq", None
-        if plan != tiers.FREE:
-            return "claude", None
-        spec = tiers.head(plan)
-        if not spec:
-            return "refuse", str(getattr(spec, "reason", spec))
-        if getattr(spec, "provider", None) == "groq":
-            return "groq", None
-        return "refuse", "Gemini free API has been decommissioned. Free Head requires GROQ_API_KEY in .env."
-    except Exception as e:                                        # noqa: BLE001
-        # A resolution error on the FREE path must not fall through to paid
-        # Claude either — same cost-surprise reasoning as above.
-        print(f"[routing_call] Free Head resolution failed: {e!r}")
-        return "refuse", (f"I couldn't set up the free Groq brain ({e}). "
-                          f"Check that GROQ_API_KEY is set in your .env file.")
+    if prov_env in ("", "groq", "claude"):
+        groq_key = ((os.environ.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY_2")
+                     or os.environ.get("SPEECH_API_KEY")) or "").strip()
+        if not groq_key:
+            return "refuse", "GROQ_API_KEY is not set in .env. Set GROQ_API_KEY to use the Groq brain."
+        return "groq", None
+    return "refuse", f"Unknown AKIRA_HEAD_PROVIDER {prov_env!r}."
 
 
 def _routing_call(messages: list[dict], date_block: str, session_id: str | None = None):
     """The routing model call, schema-constrained where the API allows it."""
     global _structured_output_ok
-
-    try:
-        from tiered_config import is_claude_disabled, CLAUDE_DISABLED_MESSAGE
-        if is_claude_disabled():
-            return _refusal_reply(CLAUDE_DISABLED_MESSAGE)
-    except Exception:
-        pass
 
     provider, payload = _head_dispatch()
     if provider == "refuse":
@@ -2000,6 +1979,13 @@ def _routing_call(messages: list[dict], date_block: str, session_id: str | None 
 
     if provider == "gemini":
         return _refusal_reply("Gemini free API has been decommissioned. Free Head routes via Groq.")
+
+    try:
+        from tiered_config import is_claude_disabled, CLAUDE_DISABLED_MESSAGE
+        if is_claude_disabled():
+            return _refusal_reply(CLAUDE_DISABLED_MESSAGE)
+    except Exception:
+        pass
 
     import egress
     import gateway_client

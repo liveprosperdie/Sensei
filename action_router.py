@@ -392,21 +392,17 @@ def parallel_ok(step: dict) -> bool:
 
 
 def _parallel_permitted() -> bool:
-    """Tier policy on racing, resolved defensively.
+    """Policy on racing guard with execution, resolved defensively.
 
-    Imported lazily: tiers pulls in servant_clients and reads the environment at
-    call time, and this module is deliberately importable (and unit-testable)
-    without that chain being live.
-
-    Any failure answers False — serial. That direction costs latency and never
-    correctness, matching how UNKNOWN rollback is treated above. A config module
-    that raises must not be able to widen what runs concurrently.
+    Default is SERIAL (AKIRA_GUARD_PARALLEL=False): the guard finishes before
+    any action runs, in both LIGHT and HEAVY load modes. Any failure answers
+    False — serial. That direction costs latency and never correctness.
     """
     try:
-        import tiers
-        return bool(tiers.guard_mode().parallel)
+        import load_mode
+        return bool(load_mode.guard_parallel_enabled())
     except Exception as e:  # noqa: BLE001 - policy lookup must never propagate
-        print(f"[router] guard_mode unavailable ({e}); forcing serial")
+        print(f"[router] guard parallel policy unavailable ({e}); forcing serial")
         return False
 
 

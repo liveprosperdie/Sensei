@@ -18,8 +18,8 @@ import claude_handler
 import llm_json
 import action_guard
 import action_router
-import tiers
 import reliability
+import load_mode
 import hardware_gate
 import background_tasks
 import system_control
@@ -197,22 +197,13 @@ _vad_stop_event = threading.Event()
 _voice_started = False
 noise_floor_tracker = audio_pipeline.AdaptiveNoiseFloor()
 
-# Resolved tier config, printed once at startup. The five layers are independent
-# env vars, so the effective configuration is not readable from any single one —
-# without this banner, diagnosing "why is delete_files not being offered" means
-# guessing which of five variables is set to what.
-#
-# warnings() reports cross-tier combinations that are broken or untested. They
-# are printed, never enforced: mixing tiers is an explicit requirement, and a
-# maintainer testing a specific pairing must be able to run it.
-_tier_config = tiers.summary()
-print(f"[tiers] {_tier_config['plans']}")
-print(f"[tiers] head={_tier_config['head']}")
-print(f"[tiers] servant={_tier_config['servant']}")
-print(f"[tiers] gated={_tier_config['servant_gated']}")
-print(f"[tiers] reliability={_tier_config['reliability']}")
-for _w in _tier_config["warnings"]:
-    print(f"[tiers] WARNING: {_w}")
+import load_mode as _load_mode_boot
+_lm_summary = _load_mode_boot.summary()
+print(f"[load_mode] mode={_lm_summary['mode']} override={_lm_summary['override']} "
+      f"voice={_lm_summary['voice_engine']} indexing={_lm_summary['indexing']} 8B={_lm_summary['local_8b']}")
+print(f"[load_mode] safety: guard_parallel={_lm_summary['safety']['guard_parallel']} "
+      f"serial_gated=True reliability_gate={_lm_summary['safety']['reliability_gate']} "
+      f"reliability={{'mode': {reliability.MODE!r}, 'threshold': {reliability.THRESHOLD}}}")
 
 # Detected local-inference hardware, printed once alongside the tier banner and
 # for the same reason: when local models are eventually wired up, "why is it not
@@ -936,27 +927,12 @@ def _guard_gated(actions: list[dict]) -> tuple[list[dict], list[str]]:
 
         action = str(step.get("action") or "").strip()
 
-        # supervised=True is a statement of fact about this function, not a
-        # convenience: everything kept here goes on to the confirmation prompt
-        # (see the docstring above — clearing the guard "only earns the step the
-        # right to be OFFERED"). Nothing reaches execution from here without a
-        # human yes, which is exactly the condition the probation provision
-        # requires. Passing False would reinstate the deadlock documented in
-        # tiers.gated_available: an unproven action would be dropped before it
-        # could ever record the runs the bar demands.
-        unavailable = tiers.gated_available(action, supervised=True)
-        if unavailable is not None:
-            print(f"[tier] not offering {action}: {unavailable.reason}")
-            notes.append(f"I can't do {action.replace('_', ' ')} right now — "
-                         f"{unavailable.reason}")
-            continue
-
-        # Offered, but not yet proven. Say so at the prompt rather than letting
-        # the difference be silent — the user is being asked to supervise
-        # precisely because the action has no track record yet.
-        if tiers.on_probation(action):
+        # Every gated step goes on to the spoken confirmation prompt, so an
+        # unproven action is offered ON PROBATION (supervised by the human yes)
+        # in BOTH LIGHT and HEAVY modes. The reliability protocol stays ON.
+        if load_mode.reliability_gate_enabled() and not reliability.cleared(action):
             left = reliability.remaining(action)
-            print(f"[tier] {action} on probation: {left} clean run(s) to go")
+            print(f"[reliability] {action} on probation: {left} clean run(s) to go")
             notes.append(
                 f"Heads up: {action.replace('_', ' ')} hasn't cleared the "
                 f"{reliability.THRESHOLD}-run reliability protocol yet "
@@ -1121,11 +1097,6 @@ def run_actions(response: dict, step_results: dict | None = None,
                   f"step {step_id} feeds a later step")
             bg_label = None
         if bg_label:
-            if tiers.plan_for(tiers.Layer.SERVANT) != tiers.PRO:
-                print(f"[run_actions] refusing background task {step['action']}: not on PRO tier")
-                result = {"success": False, "speak": True, "message": "Background tasks are only available on the Pro tier."}
-                if step_id:
-                    step_results[step_id] = result
             def _guarded_bg_run(a=step["action"], p=parameter):
                 bg_guard_step = {"action": a, "parameter": p}
                 bg_outcome = action_router.run_guarded(

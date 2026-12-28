@@ -58,13 +58,6 @@ def slides_control(action: str, parameter: str | None = None) -> dict:
                                {"name": parts[0].strip(), "slides": slides})
 
     if action == "generate":
-        # Pro-only: AI-generated presentation decks are a premium capability.
-        # Interactive create/read/update stay on Standard.
-        import tiers
-        if tiers.plan_for(tiers.Layer.SERVANT) != tiers.PRO:
-            return {"success": False, "speak": True,
-                    "message": "AI-generated slide decks are a Pro tier feature. "
-                               "You can still create presentations with your own content using 'create'."}
         # Name|brief|[slide count] — content from Gemini in a separate call,
         # returned in the exact T::body;;T::body format _slides() parses.
         sub = (parameter or "").split("|")

@@ -949,15 +949,6 @@ def _word_generate(app, doc, parameter: str | None) -> dict:
     if not title or not brief:
         return _err("Generating needs a title and a short brief of what to write.")
 
-    # Pro-only: AI-authored document generation with auto-images is a premium
-    # capability. Interactive Word operations (new/open/read/insert/format)
-    # remain on Standard.
-    import tiers
-    if tiers.plan_for(tiers.Layer.SERVANT) != tiers.PRO:
-        return {"success": False, "speak": True,
-                "message": "AI-generated Word document drafting is a Pro tier feature. "
-                           "You can still create documents and dictate text using 'new' and 'insert'."}
-
     try:
         import gemini_content
     except Exception as e:                                # pragma: no cover

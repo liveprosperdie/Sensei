@@ -177,36 +177,35 @@ def check_confirmed_gated_can_run() -> None:
 # ── 3. BEHAVIOURAL: the tier policy switch is load-bearing ──────────────────
 
 def check_parallel_switch() -> None:
-    """guard_mode().parallel=False must actually force serial.
+    """AKIRA_GUARD_PARALLEL=False (default) must force serial; failures fail closed.
 
     A declared policy flag that nothing reads is worse than no flag: it reports a
     guarantee it cannot deliver. This asserts the flag is wired, not merely
     declared.
     """
-    import tiers
+    import load_mode
     safe = {"action": "screenshot", "parameter": ""}
-    original = tiers.guard_mode
+    original = load_mode.guard_parallel_enabled
 
-    check("policy/parallel-default", action_router.parallel_ok(safe),
-          "a rollback-safe Tier A step races by default")
-
-    tiers.guard_mode = lambda plan=None: types.SimpleNamespace(
-        plan="test", parallel=False, serial_gated=True, reliability_gate=False)
+    load_mode.guard_parallel_enabled = lambda: True
     try:
-        check("policy/parallel-off", not action_router.parallel_ok(safe),
-              "parallel=False forces the serial path")
+        check("policy/parallel-opt-in", action_router.parallel_ok(safe),
+              "a rollback-safe Tier A step races only when explicitly opted in")
     finally:
-        tiers.guard_mode = original
+        load_mode.guard_parallel_enabled = original
 
-    def _boom(plan=None):
-        raise RuntimeError("simulated tier config failure")
+    check("policy/serial-by-default", not action_router.parallel_ok(safe),
+          "default is serial: guard finishes before any action runs")
 
-    tiers.guard_mode = _boom
+    def _boom():
+        raise RuntimeError("simulated policy failure")
+
+    load_mode.guard_parallel_enabled = _boom
     try:
         check("policy/fail-closed", not action_router.parallel_ok(safe),
               "a raising policy lookup falls back to serial, never parallel")
     finally:
-        tiers.guard_mode = original
+        load_mode.guard_parallel_enabled = original
 
 
 # ── 4. STATIC: no path bypasses the router ──────────────────────────────────

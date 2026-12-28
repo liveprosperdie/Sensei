@@ -929,8 +929,7 @@ def test_phase2_egress_denied_handled_by_all_callers(tmp_path, monkeypatch):
          patch.object(executor, "_resolve_path", return_value=(str(f), None)), \
          patch.object(executor, "_resolve_targets", return_value=([str(f)], None, None)), \
          patch.object(office_control, "_app", return_value=(MagicMock(), None)), \
-         patch.object(office_control, "_word_write_blocks", return_value=None), \
-         patch("tiers.plan_for", return_value="pro"):
+         patch.object(office_control, "_word_write_blocks", return_value=None):
 
         r1 = executor.read_file(str(f))
         r2 = executor.summarize_file(str(f))
@@ -953,12 +952,18 @@ def test_stt_default_groq_disclosed_default(tmp_path, monkeypatch):
     log_path = tmp_path / "egress_log.jsonl"
     monkeypatch.setenv("AKIRA_EGRESS_LOG_PATH", str(log_path))
     monkeypatch.delenv("AKIRA_STT_CLOUD", raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.delenv("SPEECH_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY_2", raising=False)
 
     # 1 second of dummy 16kHz silence
     audio = np.zeros(16000, dtype=np.float32)
 
-    with EgressCapture() as cap:
-        cap.transcription_text = "open notepad"
+    fake_client = MagicMock()
+    fake_client.audio.transcriptions.create.return_value = MagicMock(text="open notepad")
+
+    with EgressCapture() as cap, \
+         patch.object(akira, "Groq", return_value=fake_client):
         text = akira.transcribe_command(audio)
         assert text == "open notepad"
 
@@ -972,41 +977,50 @@ def test_stt_default_groq_disclosed_default(tmp_path, monkeypatch):
     assert "groq" in stt_entries[0]["destination"].lower()
 
 
-def test_stt_cloud_disabled_local_only(tmp_path, monkeypatch):
+def test_stt_missing_keys_zero_cloud_calls(tmp_path, monkeypatch):
+    """When no Groq/Speech keys are configured, STT makes zero cloud calls and returns empty string."""
     import akira
     import numpy as np
 
     log_path = tmp_path / "egress_log.jsonl"
     monkeypatch.setenv("AKIRA_EGRESS_LOG_PATH", str(log_path))
-    monkeypatch.setenv("AKIRA_STT_CLOUD", "0")
+    monkeypatch.delenv("SPEECH_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY_2", raising=False)
 
     audio = np.zeros(16000, dtype=np.float32)
 
     with EgressCapture() as cap, \
-         patch.object(akira, "_transcribe_local", return_value="local transcribed text") as mock_local:
+         patch.object(akira, "groq_client", None), \
+         patch.object(akira, "speak_and_wait"):
         text = akira.transcribe_command(audio)
-        assert text == "local transcribed text"
-        mock_local.assert_called_once()
-        # Verify 0 cloud events recorded
+        assert text == ""
         assert len(cap.cloud_events) == 0
 
 
-def test_stt_groq_failure_fallback_to_local(tmp_path, monkeypatch):
+def test_stt_groq_failure_no_secondary_cloud_or_local_whisper(tmp_path, monkeypatch):
+    """When Groq STT fails, it returns empty string cleanly without leaking to another cloud or loading local whisper."""
     import akira
     import numpy as np
 
     log_path = tmp_path / "egress_log.jsonl"
     monkeypatch.setenv("AKIRA_EGRESS_LOG_PATH", str(log_path))
-    monkeypatch.setenv("AKIRA_STT_CLOUD", "1")
+    monkeypatch.setenv("GROQ_API_KEY", "test-groq-key")
+    monkeypatch.delenv("SPEECH_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY_2", raising=False)
 
     audio = np.zeros(16000, dtype=np.float32)
+    fake_client = MagicMock()
+    fake_client.audio.transcriptions.create.side_effect = RuntimeError("Groq 429 Rate limit")
 
     with EgressCapture() as cap, \
-         patch.object(akira.groq_client.audio.transcriptions, "create", side_effect=RuntimeError("Groq 429 Rate limit")), \
-         patch.object(akira, "_transcribe_local", return_value="recovered locally") as mock_local:
+         patch.object(akira, "Groq", return_value=fake_client), \
+         patch.object(akira, "speak_and_wait"), \
+         patch.object(akira, "_transcribe_local") as mock_local:
         text = akira.transcribe_command(audio)
-        assert text == "recovered locally"
-        mock_local.assert_called_once()
+        assert text == ""
+        mock_local.assert_not_called()
+        assert len(cap.cloud_events) == 0
 
 
 def test_private_content_other_features_still_denied_without_consent(tmp_path, monkeypatch):

@@ -48,14 +48,12 @@ WATCHED_FILES = [
     "slides_control.py",
     "structural_ui.py",
     "system_control.py",
-    "tiers.py",
     "verify_akira_head.py",
     "verify_guard_coverage.py",
     "verify_guard_wiring.py",
     "verify_hardware_gate.py",
     "verify_router.py",
-    "verify_servant_tier.py",
-    "verify_tiers.py"
+    "verify_servant_tier.py"
 ]
 LINE_THRESHOLD = 15  # commits once changes cross this, tune as you like
 DEBOUNCE_SECONDS = 5  # waits this long after last edit before checking, avoids mid-save races
