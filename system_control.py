@@ -578,37 +578,35 @@ def hibernate_available() -> bool:
 def sleep_pc(parameter: str = "") -> dict:
     """Sleep via Application.SetSuspendState(Suspend).
 
-    powrprof's SetSuspendState(bHibernate=FALSE) HIBERNATES anyway whenever
-    hibernation is enabled, so it cannot be used for a real sleep. The
-    WinForms call maps to the correct S3 transition.
-
-    NOT run through _run(): SetSuspendState does not return until the machine
-    WAKES UP again, so waiting on it always hit the subprocess timeout and
-    reported "timed out" / FAILED even though the PC had genuinely slept —
-    the log contradicted what the user saw. Spawned detached instead, so the
-    outcome we report matches reality: success here means "suspend request
-    issued", which is the last thing observable before the CPU stops.
-
-    Hibernate is deliberately NOT disabled first. Turning it off to force S3
-    would destroy the user's existing hibernate/fast-startup configuration as
-    a side effect of a "sleep" command.
+    Always requires real user confirmation (returns needs_confirmation + _execute
+    closure), even when called directly, so a direct call can never suspend the
+    PC without explicit approval.
     """
-    try:
-        subprocess.Popen(
-            ["powershell", "-NoProfile", "-Command",
-             "Add-Type -AssemblyName System.Windows.Forms; "
-             "[System.Windows.Forms.Application]::SetSuspendState("
-             "[System.Windows.Forms.PowerState]::Suspend, $false, $false)"],
-            creationflags=_NO_WINDOW)
-    except Exception as e:
-        print(f"[SYS] sleep failed to launch: {e}")
-        return {"success": False, "message": "I couldn't put the PC to sleep."}
+    def _do_sleep() -> dict:
+        try:
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command",
+                 "Add-Type -AssemblyName System.Windows.Forms; "
+                 "[System.Windows.Forms.Application]::SetSuspendState("
+                 "[System.Windows.Forms.PowerState]::Suspend, $false, $false)"],
+                creationflags=_NO_WINDOW)
+        except Exception as e:
+            print(f"[SYS] sleep failed to launch: {e}")
+            return {"success": False, "message": "I couldn't put the PC to sleep."}
 
-    # Give the transition a moment to begin so a real launch failure (bad
-    # assembly, blocked policy) still surfaces while we can speak.
-    time.sleep(1.5)
-    print("[SYS] sleep: suspend requested via SetSuspendState(Suspend)")
-    return {"success": True, "message": "Going to sleep."}
+        # Give the transition a moment to begin so a real launch failure (bad
+        # assembly, blocked policy) still surfaces while we can speak.
+        time.sleep(1.5)
+        print("[SYS] sleep: suspend requested via SetSuspendState(Suspend)")
+        return {"success": True, "message": "Going to sleep."}
+
+    msg = "Should I put your PC to sleep now?"
+    return {
+        "needs_confirmation": True,
+        "confirm_message": msg,
+        "message": msg,
+        "_execute": _do_sleep,
+    }
 
 
 def hibernate_pc(parameter: str = "") -> dict:

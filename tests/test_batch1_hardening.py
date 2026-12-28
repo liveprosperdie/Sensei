@@ -155,3 +155,22 @@ def test_compress_traversal_and_extract_limits(tmp_path):
         r_many = executor.extract_files(f"{many}|{tmp_path / 'out'}")
         assert r_many["success"] is False
         assert "limit" in r_many["message"].lower()
+
+
+def test_sleep_pc_requires_confirmation_even_on_direct_call():
+    import system_control
+
+    with patch.object(system_control.subprocess, "Popen", side_effect=AssertionError("must not sleep before confirmation")) as mock_popen:
+        res = system_control.sleep_pc()
+        assert isinstance(res, dict)
+        assert res.get("needs_confirmation") is True
+        assert callable(res.get("_execute"))
+        mock_popen.assert_not_called()
+
+    # Executing the returned closure after user confirmation invokes Popen (mocked, never sleeps)
+    with patch.object(system_control.subprocess, "Popen") as mock_popen, \
+         patch.object(system_control.time, "sleep"):
+        out = res["_execute"]()
+        assert out["success"] is True
+        mock_popen.assert_called_once()
+
