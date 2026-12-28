@@ -20,6 +20,7 @@ import action_guard
 import action_router
 import reliability
 import load_mode
+import routing_pipeline
 import hardware_gate
 import background_tasks
 import system_control
@@ -1804,103 +1805,20 @@ def get_akira_response(text: str, session_id: str | None = None,
         except Exception:
             pass
 
-    # ── Tiered Routing Layer (Option A: Collapsed Regex Fast-Path / Groq Direct -> Claude) ──
-    routing_mode = (os.environ.get("AKIRA_ROUTING_MODE") or "tiered").strip().lower()
-    if routing_mode == "tiered":
-        try:
-            import tiered_classifier
-            import session_context_cache
-
-            # Compute environment context (running apps, active tabs, session memory on Turn 1; deltas on Turn 2+)
-            cache = session_context_cache.get_cache()
-            delta_context = None
-            try:
-                note_fn = obsidian_context.session_line if "obsidian_context" in globals() else None
-                curr_turn = globals().get("_session_turn_counter", 1)
-                delta_context = cache.get_context_for_turn(
-                    session_id=session_id or "default_session",
-                    turn_index=curr_turn,
-                    get_pc_context_fn=get_pc_context,
-                    get_all_tabs_fn=get_all_tabs,
-                    get_note_fn=note_fn
-                )
-            except Exception as _ctx_err:
-                print(f"[tiered_routing] Environment context error: {_ctx_err!r}")
-
-            envelope = tiered_classifier.classify_and_synthesize(raw_text or text, delta_context=delta_context)
-            if envelope and not envelope.get("escalate"):
-                print(f"[tiered_routing] Synthesized envelope: mode={envelope.get('mode')} action={envelope.get('action')}")
-                return envelope
-
-            # ── Procedural Memory Hook (Shadow mode by default, no replay unless enabled) ──
-            try:
-                import procedural_memory as pm
-                recalled = pm.check_procedural_recall(raw_text or text)
-                if recalled and pm.get_mode() == "replay":
-                    print(f"[procedural_memory] Replaying procedure {recalled.get('procedure_id')}")
-                    return recalled
-            except Exception as _pm_err:
-                print(f"[procedural_memory] Recall check warning: {_pm_err!r}")
-
-            trigger = envelope.get("escalate_trigger", envelope.get("reason", "router_escalate")) if envelope else "synthesis_none"
-            print(f"[tiered_routing] Escalated to Free API Brain (trigger={trigger})")
-            free_envelope = tiered_classifier.escalate_to_free_brain(raw_text or text, delta_context=delta_context, reason=trigger)
-            if free_envelope and isinstance(free_envelope, dict):
-                free_envelope.setdefault("origin_brain", "free")
-                return free_envelope
-        except Exception as _tier_err:
-            print(f"[tiered_routing] Tiered routing exception: {_tier_err!r} — attempting Free API escalation")
-            try:
-                free_envelope = tiered_classifier.escalate_to_free_brain(raw_text or text, delta_context=delta_context, reason=str(_tier_err))
-                if free_envelope and isinstance(free_envelope, dict):
-                    free_envelope.setdefault("origin_brain", "free")
-                    return free_envelope
-            except Exception as _free_err:
-                print(f"[tiered_routing] Free brain escalation error: {_free_err!r}")
-
-    try:
-        from tiered_config import is_claude_disabled, CLAUDE_DISABLED_MESSAGE
-        if is_claude_disabled():
-            print("[get_akira_response] Claude API disabled via AKIRA_DISABLE_CLAUDE")
-            return {
-                "mode": "conversation",
-                "response": CLAUDE_DISABLED_MESSAGE,
-                "end_session": False,
-            }
-    except Exception:
-        pass
-
-    try:
-        raw = claude_handler.ask_akira(text, skip_context=True, session_id=session_id)
-        if not (raw or "").strip():
-            return {"mode": "conversation",
-                    "response": "Having trouble connecting right now.", "end_session": False}
-        # Tolerant parse: the model emits raw newlines and bare quotes inside
-        # string values, and a long parameter can end the reply mid-string.
-        # llm_json repairs the first and REPORTS the second.
-        response, info = llm_json.parse(raw)
-        if response is None:
-            print(f"[get_akira_response] unparseable reply: {raw[:400]!r}")
-            return {"mode": "conversation",
-                    "response": "Something went wrong on my end. Say that again.",
-                    "end_session": False}
-        if info["truncated"]:
-            # A cut-off string means the last value is INCOMPLETE. Acting on it
-            # would type half a paragraph into the user's document, so refuse
-            # and say why instead of silently doing something wrong.
-            print("[get_akira_response] reply was truncated mid-string — "
-                  "refusing to execute the actions in it")
-            return {"mode": "conversation",
-                    "response": "That answer came back cut off, so I didn't run it. "
-                                "If you want long content written, ask me to generate "
-                                "it and I'll write it properly.",
-                    "end_session": False}
-        response.setdefault("origin_brain", "claude")
-        return response
-    except Exception as e:
-        print(f"[get_akira_response] unexpected error: {e!r}")
-        return {"mode": "conversation",
-                "response": "Something went wrong. Try again.", "end_session": False}
+    # ── Routing: ONE pipeline shared with text_mode.py (see routing_pipeline.py) ──
+    # rules -> Groq router -> Groq free brain -> Claude only if explicitly enabled.
+    delta_context = None
+    if (os.environ.get("AKIRA_ROUTING_MODE") or "tiered").strip().lower() == "tiered":
+        note_fn = obsidian_context.session_line if "obsidian_context" in globals() else None
+        curr_turn = globals().get("_session_turn_counter", 1)
+        delta_context = routing_pipeline.build_delta_context(
+            session_id or "default_session", curr_turn,
+            get_pc_context_fn=get_pc_context,
+            get_all_tabs_fn=get_all_tabs,
+            get_note_fn=note_fn,
+        )
+    return routing_pipeline.route_utterance(
+        text, raw_text=raw_text, session_id=session_id, delta_context=delta_context)
 
 
 def _build_session_context(turn_index: int = 1) -> str:

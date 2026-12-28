@@ -1236,6 +1236,14 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
         param = "unmute" if "unmute" in t else "mute"
         return {"mode": "command", "action": "adjust_volume", "parameter": param, "actions": [{"action": "adjust_volume", "parameter": param}], "response": f"Audio {param}d.", "confirmation_required": False, "end_session": False}
 
+    # 1b. Hinglish volume ("volume kam karo", "awaaz badhao") — strictly anchored
+    _vol_noun = r"(?:volume|awaaz|awaz|aawaz|sound)"
+    _vol_tail = r"(?:\s+(?:kar\s*do|kardo|karo|do))?"
+    if re.match(rf"^{_vol_noun}\s+(?:thoda\s+)?(?:kam|ghata(?:o)?|dheere|low|down){_vol_tail}$", t):
+        return {"mode": "command", "action": "adjust_volume", "parameter": "-10", "actions": [{"action": "adjust_volume", "parameter": "-10"}], "response": "Turning the volume down.", "confirmation_required": False, "end_session": False}
+    if re.match(rf"^{_vol_noun}\s+(?:thoda\s+)?(?:badha(?:o)?|zyada|jyada|tez|high|up){_vol_tail}$", t):
+        return {"mode": "command", "action": "adjust_volume", "parameter": "+10", "actions": [{"action": "adjust_volume", "parameter": "+10"}], "response": "Turning the volume up.", "confirmation_required": False, "end_session": False}
+
     # 2. Spotify / Media Transport
     if t in ("pause", "pause music", "pause playback", "pause spotify", "stop music", "pause video"):
         return {"mode": "command", "action": "spotify_control", "parameter": "pause", "actions": [{"action": "spotify_control", "parameter": "pause"}], "response": "Paused.", "confirmation_required": False, "end_session": False}
@@ -1290,6 +1298,13 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
     # 5. System Utilities
     if t in ("lock", "lock pc", "lock the computer", "lock screen"):
         return {"mode": "command", "action": "lock_pc", "parameter": "", "actions": [{"action": "lock_pc", "parameter": ""}], "response": "Locking your PC.", "confirmation_required": False, "end_session": False}
+    # Sleep: dangerous, so the envelope is still gated by guard_action_envelope
+    # (pending_actions + real user confirmation) in BOTH entry points, and
+    # sleep_pc itself asks again on a direct call.
+    if (re.match(r"^sleep\s+(?:the\s+|my\s+)?(?:pc|computer|laptop)$", t)
+            or re.match(r"^put\s+(?:the\s+|my\s+)?(?:pc|computer|laptop)\s+(?:to\s+sleep|in(?:to)?\s+sleep(?:\s+mode)?)$", t)
+            or re.match(r"^(?:pc|computer|laptop)\s+(?:ko\s+)?sleep(?:\s+(?:mode|kar\s*do|kardo|karo))?$", t)):
+        return {"mode": "command", "action": "sleep_pc", "parameter": "", "actions": [{"action": "sleep_pc", "parameter": ""}], "response": "Putting your PC to sleep.", "confirmation_required": False, "end_session": False}
     if t in ("what time is it", "what's the time", "current time", "tell me the time"):
         import datetime as dt
         now_str = dt.datetime.now().strftime("%I:%M %p")
@@ -1358,6 +1373,13 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
         app_name = app_m.group(1).strip()
         # Exclude reserved words or ambiguous keywords
         if app_name.lower() not in ("tab", "file", "doc", "document", "note", "folder", "window", "url", "site", "to", "in"):
+            return {"mode": "command", "action": "open_application", "parameter": app_name, "actions": [{"action": "open_application", "parameter": app_name}], "response": f"Opening {app_name}.", "confirmation_required": False, "end_session": False}
+
+    # 9b. Hinglish app launch: "brave kholo", "chrome khol do", "spotify chalao"
+    hi_m = re.match(r"^([a-zA-Z0-9_\-]+)\s+(?:kholo|khol\s*do|kholdo|khol|chalao|chala\s*do|open\s+karo|open\s+kar\s*do|launch\s+karo|start\s+karo)$", orig_t, re.IGNORECASE)
+    if hi_m:
+        app_name = hi_m.group(1).strip()
+        if app_name.lower() not in ("tab", "file", "doc", "document", "note", "folder", "window", "url", "site", "to", "in", "yeh", "ye", "woh", "wo", "isko", "usko", "ise", "use"):
             return {"mode": "command", "action": "open_application", "parameter": app_name, "actions": [{"action": "open_application", "parameter": app_name}], "response": f"Opening {app_name}.", "confirmation_required": False, "end_session": False}
 
     return None

@@ -270,6 +270,55 @@ def test_transcribe_command_no_local_fallback_on_groq_error(monkeypatch):
     assert "groq" in mock_speak.call_args.args[0].lower()
 
 
+def test_unified_pipeline_routes_hinglish_and_sleep_without_claude(monkeypatch):
+    """Both akira.py and text_mode.py route via routing_pipeline (rules -> Groq),
+    with Claude disabled and actions mocked."""
+    import akira
+    import text_mode
+    import routing_pipeline
+
+    monkeypatch.setenv("AKIRA_DISABLE_CLAUDE", "true")
+    monkeypatch.setenv("AKIRA_ROUTING_MODE", "tiered")
+
+    cases = [
+        ("brave kholo", "open_application", "brave"),
+        ("volume kam karo", "adjust_volume", "-10"),
+        ("sleep the pc", "sleep_pc", ""),
+    ]
+
+    for utt, expected_action, expected_param in cases:
+        with patch("claude_handler.ask_akira", side_effect=AssertionError("Claude must not be called")), \
+             patch("tiered_classifier._call_groq_router", side_effect=AssertionError("Rules should match in <1ms")):
+            # 1. Voice entry point
+            env_voice = akira.get_akira_response(utt, raw_text=utt)
+            assert env_voice is not None
+            assert env_voice.get("mode") == "command"
+            assert env_voice.get("action") == expected_action
+            assert env_voice.get("parameter") == expected_param
+
+            # 2. Text entry point (uses exact same routing_pipeline)
+            env_text = routing_pipeline.route_utterance(utt, raw_text=utt, session_id="text_mode")
+            assert env_text.get("mode") == "command"
+            assert env_text.get("action") == expected_action
+            assert env_text.get("parameter") == expected_param
+
+    # text_mode.handle_utterance runs with mocked executor + denies confirmation for sleep_pc
+    with patch("executor.execute", return_value={"success": True, "message": "mocked"}) as mock_exec, \
+         patch("builtins.input", return_value="n"):
+        text_mode.handle_utterance("brave kholo")
+        assert mock_exec.called
+        assert mock_exec.call_args.args[0] == "open_application"
+
+        mock_exec.reset_mock()
+        text_mode.handle_utterance("volume kam karo")
+        assert mock_exec.called
+        assert mock_exec.call_args.args[0] == "adjust_volume"
+
+        mock_exec.reset_mock()
+        text_mode.handle_utterance("sleep the pc")
+        mock_exec.assert_not_called()  # gated and declined with "n"
+
+
 def test_shared_dangerous_actions_union_between_voice_and_text():
     import akira
     import guard_rules
