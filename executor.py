@@ -3898,12 +3898,16 @@ def create_file(parameter: str | None = None) -> dict:
     """create_file|path|optional content — refuses to clobber existing files."""
     print(f"[create_file] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
-    fpath, err = _resolve_path(parts[0] if parts and parts[0] else None)
+    raw_target = parts[0] if parts and parts[0] else None
+    prot_err = _check_protected_path(raw_target, action_label="create")
+    if prot_err:
+        return {"success": False, "message": prot_err}
+    fpath, err = _resolve_path(raw_target)
     if err:
         return {"success": False, "message": err}
-    import security_guard
-    if security_guard.is_codebase_path(fpath):
-        return {"success": False, "message": "Self-modification of Akira's source code is strictly not permitted."}
+    prot_err = _check_protected_path(fpath, action_label="create")
+    if prot_err:
+        return {"success": False, "message": prot_err}
     if os.path.exists(fpath):
         return {"success": False, "message": f"{os.path.basename(fpath)} already exists — say write file if you want to overwrite it."}
     content = "|".join(parts[1:]) if len(parts) > 1 else ""
@@ -4099,43 +4103,64 @@ def stop_reading(parameter: str | None = None) -> dict:
 
 
 def write_file(parameter: str | None = None) -> dict:
-    """write_file|path|content — overwrites. GATED by akira.py's safety net
-    (RISKY file actions) under EVERY entry point before this runs."""
+    """write_file|path|content — never silently overwrites existing files.
+    Refuses drive roots, system/startup folders, ADS, UNC, and Akira source."""
     print(f"[write_file] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
-    fpath, err = _resolve_path(parts[0] if parts and parts[0] else None)
+    raw_target = parts[0] if parts and parts[0] else None
+    prot_err = _check_protected_path(raw_target, action_label="write")
+    if prot_err:
+        return {"success": False, "message": prot_err}
+    fpath, err = _resolve_path(raw_target)
     if err:
         return {"success": False, "message": err}
-    import security_guard
-    if security_guard.is_codebase_path(fpath):
-        return {"success": False, "message": "Self-modification of Akira's source code is strictly not permitted."}
+    prot_err = _check_protected_path(fpath, action_label="write")
+    if prot_err:
+        return {"success": False, "message": prot_err}
     if len(parts) < 2:
         return {"success": False, "message": "Tell me what to write, like write file|notes.txt|the content."}
     content = "|".join(parts[1:])  # content may legitimately contain |
-    existed = os.path.isfile(fpath)
-    try:
-        os.makedirs(os.path.dirname(fpath) or ".", exist_ok=True)
-        with open(fpath, "w", encoding="utf-8") as f:
-            f.write(content)
-    except Exception as e:
-        return {"success": False, "message": f"Couldn't write the file: {e}"}
-    _remember(fpath)
-    return {"success": True, "message": f"{'Overwrote' if existed else 'Wrote'} {os.path.basename(fpath)} ({len(content)} chars)."}
+    real_fpath = os.path.realpath(fpath)
+
+    def _do_write():
+        prot_now = _check_protected_path(real_fpath, action_label="write")
+        if prot_now:
+            return {"success": False, "message": prot_now}
+        existed_now = os.path.isfile(real_fpath)
+        try:
+            os.makedirs(os.path.dirname(real_fpath) or ".", exist_ok=True)
+            with open(real_fpath, "w", encoding="utf-8") as f:
+                f.write(content)
+        except Exception as e:
+            return {"success": False, "message": f"Couldn't write the file: {e}"}
+        _remember(real_fpath)
+        return {"success": True, "message": f"{'Overwrote' if existed_now else 'Wrote'} {os.path.basename(real_fpath)} ({len(content)} chars)."}
+
+    if os.path.exists(real_fpath):
+        return _gated(
+            f"'{real_fpath}' already exists. Should I overwrite it with {len(content)} chars?",
+            _do_write,
+        )
+    return _do_write()
 
 
 def edit_file(parameter: str | None = None) -> dict:
     """edit_file|path|find|replace — single unique occurrence only; fails
-    loud on 0 or >1 matches. GATED like write_file."""
+    loud on 0 or >1 matches. Refuses protected paths."""
     print(f"[edit_file] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     if len(parts) < 3:
         return {"success": False, "message": "Edit needs a file, the text to find, and the replacement — edit file|path|find|replace."}
-    fpath, err = _resolve_path(parts[0] if parts[0] else None)
+    raw_target = parts[0] if parts[0] else None
+    prot_err = _check_protected_path(raw_target, action_label="edit")
+    if prot_err:
+        return {"success": False, "message": prot_err}
+    fpath, err = _resolve_path(raw_target)
     if err:
         return {"success": False, "message": err}
-    import security_guard
-    if security_guard.is_codebase_path(fpath):
-        return {"success": False, "message": "Self-modification of Akira's source code is strictly not permitted."}
+    prot_err = _check_protected_path(fpath, action_label="edit")
+    if prot_err:
+        return {"success": False, "message": prot_err}
     if not os.path.isfile(fpath):
         return {"success": False, "message": f"That file doesn't exist: {fpath}"}
     find_text, replace_text = parts[1], parts[2]
@@ -4348,10 +4373,22 @@ def _enumerate_files(files: list, limit: int = 8) -> str:
 
 
 def _move_batch(pairs: list) -> dict:
-    """Shared executor for move/organize/rename: [(src, dest_path), ...]."""
+    """Shared executor for move/organize/rename: [(src, dest_path), ...].
+    Refuses protected paths and never silently overwrites an existing target."""
     moved, failed = 0, []
     for src, dest in pairs:
         try:
+            src_err = _check_protected_path(src, action_label="move")
+            if src_err:
+                failed.append(f"{os.path.basename(src)} ({src_err})")
+                continue
+            dest_err = _check_protected_path(dest, action_label="move into")
+            if dest_err:
+                failed.append(f"{os.path.basename(dest)} ({dest_err})")
+                continue
+            if os.path.exists(dest):
+                failed.append(f"{os.path.basename(dest)} (already exists — refusing to overwrite)")
+                continue
             os.makedirs(os.path.dirname(dest), exist_ok=True)
             shutil.move(src, dest)
             moved += 1
@@ -4680,26 +4717,40 @@ def _resolve_dest(raw: str) -> tuple[str | None, str | None]:
 
 
 def copy_files(parameter: str | None = None) -> dict:
-    """copy_files|spec|dest_folder — files AND folders, non-destructive, ungated."""
+    """copy_files|spec|dest_folder — files AND folders. Refuses protected paths
+    and never silently overwrites existing destination files."""
     print(f"[copy_files] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     if len(parts) < 2 or not parts[1].strip():
         return {"success": False, "message": "Copy needs files and a destination — copy files|*.png|D:\\backup."}
+    raw_err = _check_protected_path(parts[0], action_label="copy")
+    if raw_err:
+        return {"success": False, "message": raw_err}
+    raw_dest_err = _check_protected_path(parts[1], action_label="copy into")
+    if raw_dest_err:
+        return {"success": False, "message": raw_dest_err}
     targets, _, err = _resolve_targets(parts[0], include_dirs=True)
     if err:
         return {"success": False, "message": err}
+    for t in targets:
+        terr = _check_protected_path(t, action_label="copy")
+        if terr:
+            return {"success": False, "message": terr}
     dest, derr = _resolve_dest(parts[1])
     if derr:
         return {"success": False, "message": derr}
-    import security_guard
-    if security_guard.is_codebase_path(dest):
-        return {"success": False, "message": "Copying files into Akira's source code directory is strictly prohibited."}
+    d_prot = _check_protected_path(dest, action_label="copy into")
+    if d_prot:
+        return {"success": False, "message": d_prot}
+    collisions = [os.path.basename(t) for t in targets if os.path.exists(os.path.join(dest, os.path.basename(t)))]
+    if collisions:
+        return {"success": False, "message": f"Refusing to overwrite existing destination item(s): {', '.join(collisions[:5])}."}
     try:
         os.makedirs(dest, exist_ok=True)
         for t in targets:
             target_path = os.path.join(dest, os.path.basename(t))
             if os.path.isdir(t):
-                shutil.copytree(t, target_path, dirs_exist_ok=True)
+                shutil.copytree(t, target_path, dirs_exist_ok=False)
             else:
                 shutil.copy2(t, target_path)
     except Exception as e:
@@ -4708,27 +4759,35 @@ def copy_files(parameter: str | None = None) -> dict:
 
 
 def move_files(parameter: str | None = None) -> dict:
-    """move_files|spec|dest_folder — files AND folders. GATED: enumerates
-    exactly what moves where, then waits for a spoken yes."""
+    """move_files|spec|dest_folder — files AND folders. Always GATED: inline
+    '|confirmed' flags are ignored; approval comes only from the user's reply."""
     print(f"[move_files] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     if len(parts) < 2 or not parts[1].strip():
         return {"success": False, "message": "Move needs files and a destination — move files|*.pdf|D:\\archive."}
-    is_confirmed = any(p.strip().lower() in ("confirmed", "yes", "true") for p in parts[2:])
+    raw_err = _check_protected_path(parts[0], action_label="move")
+    if raw_err:
+        return {"success": False, "message": raw_err}
+    raw_dest_err = _check_protected_path(parts[1], action_label="move into")
+    if raw_dest_err:
+        return {"success": False, "message": raw_dest_err}
     targets, _, err = _resolve_targets(parts[0], include_dirs=True)
     if err:
         return {"success": False, "message": err}
-    import security_guard
-    if any(security_guard.is_codebase_path(t) for t in targets):
-        return {"success": False, "message": "Moving Akira's source code files is strictly not permitted."}
+    for t in targets:
+        terr = _check_protected_path(t, action_label="move")
+        if terr:
+            return {"success": False, "message": terr}
     dest, derr = _resolve_dest(parts[1])
     if derr:
         return {"success": False, "message": derr}
+    d_prot = _check_protected_path(dest, action_label="move into")
+    if d_prot:
+        return {"success": False, "message": d_prot}
     pairs = [(t, os.path.join(dest, os.path.basename(t))) for t in targets]
-    if is_confirmed:
-        res = _move_batch(pairs)
-        res["speak"] = True
-        return res
+    collisions = [os.path.basename(d) for _, d in pairs if os.path.exists(d)]
+    if collisions:
+        return {"success": False, "message": f"Refusing to overwrite existing destination item(s): {', '.join(collisions[:5])}."}
     msg = (f"I'll move {_count_kinds(targets)} to {os.path.basename(dest) or dest}: "
            f"{_enumerate_files(targets)}. Should I go ahead?")
     return _gated(msg, lambda: _move_batch(pairs))
@@ -4743,22 +4802,27 @@ def organize_files(parameter: str | None = None) -> dict:
 
 def delete_files(parameter: str | None = None) -> dict:
     """delete_files|spec|root? — NON-DESTRUCTIVE HANDOFF: never deletes files
-    or folders directly. Resolves the target(s), opens File Explorer with the
-    target highlighted/selected, and tells the user 'now you can delete it yourself'."""
+    or folders directly. Refuses drive roots, system/startup folders, ADS, UNC,
+    and Akira source code even when called directly."""
     print(f"[delete_files] non-destructive handoff called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     spec = parts[0].strip() if parts and parts[0] else None
     root = parts[1].strip() if len(parts) > 1 and parts[1].strip().lower() not in ("confirmed", "yes", "true", "proceed", "go ahead") else None
     if spec:
-        bad_reason = _is_unsafe_path_input(spec)
-        if bad_reason:
-            return {"success": False, "message": bad_reason}
+        prot_err = _check_protected_path(spec, action_label="delete")
+        if prot_err:
+            return {"success": False, "message": prot_err}
+    if root:
+        root_err = _check_protected_path(root, action_label="delete in")
+        if root_err:
+            return {"success": False, "message": root_err}
     targets, _, err = _resolve_targets(spec, root, include_dirs=True)
     if err:
         return {"success": False, "message": err}
-    import security_guard
-    if any(security_guard.is_codebase_path(t) for t in targets):
-        return {"success": False, "message": "Self-modification or deletion of Akira's source code is strictly not permitted."}
+    for t in targets:
+        terr = _check_protected_path(t, action_label="delete")
+        if terr:
+            return {"success": False, "message": terr}
     first_target = os.path.normpath(targets[0])
     if os.environ.get("AKIRA_HEADLESS_TEST") != "1":
         try:
@@ -4794,17 +4858,20 @@ _ORGANIZE_CATEGORIES = {
 
 def organize_folder(parameter: str | None = None) -> dict:
     """organize_folder|folder — plans category subfolders by extension,
-    GATED with a spoken per-category enumeration. If confirmed, executes directly."""
+    always GATED with a spoken per-category enumeration. Inline '|confirmed'
+    flags are ignored; approval comes only from the user's real reply."""
     print(f"[organize_folder] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     raw_folder = parts[0].strip() if parts else parameter
-    is_confirmed = len(parts) > 1 and parts[1].strip().lower() in ("confirmed", "yes", "true", "proceed", "go ahead")
+    prot_err = _check_protected_path(raw_folder, action_label="organize")
+    if prot_err:
+        return {"success": False, "message": prot_err}
     folder, err = _resolve_path(raw_folder, want_dir=True)
     if err:
         return {"success": False, "message": err}
-    import security_guard
-    if security_guard.is_codebase_path(folder):
-        return {"success": False, "message": "Organizing Akira's source code directory is strictly prohibited."}
+    prot_err = _check_protected_path(folder, action_label="organize")
+    if prot_err:
+        return {"success": False, "message": prot_err}
     if not os.path.isdir(folder):
         return {"success": False, "message": f"That folder doesn't exist: {folder}"}
     pairs, counts = [], {}
@@ -4818,10 +4885,6 @@ def organize_folder(parameter: str | None = None) -> dict:
         counts[cat] = counts.get(cat, 0) + 1
     if not pairs:
         return {"success": False, "message": f"There are no loose files to organize in {folder}."}
-    if is_confirmed:
-        res = _move_batch(pairs)
-        res["speak"] = True
-        return res
     top_cats = sorted(counts.items(), key=lambda x: -x[1])[:2]
     cat_summary = " and ".join(f"{cat} ({n})" for cat, n in top_cats)
     other_count = sum(n for cat, n in counts.items() if cat not in dict(top_cats))
@@ -4834,31 +4897,48 @@ def organize_folder(parameter: str | None = None) -> dict:
 
 def bulk_rename_files(parameter: str | None = None) -> dict:
     """bulk_rename_files|spec|new_base — renames to new_base-001.ext etc.,
-    GATED with old-to-new enumeration."""
+    GATED with old-to-new enumeration. Refuses protected paths and collisions."""
     print(f"[bulk_rename_files] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     if len(parts) < 2 or not parts[1].strip():
         return {"success": False, "message": "Rename needs files and a new base name — bulk rename files|*.jpg|vacation."}
+    raw_err = _check_protected_path(parts[0], action_label="rename")
+    if raw_err:
+        return {"success": False, "message": raw_err}
     files, _, err = _resolve_targets(parts[0])
     if err:
         return {"success": False, "message": err}
+    for f in files:
+        ferr = _check_protected_path(f, action_label="rename")
+        if ferr:
+            return {"success": False, "message": ferr}
     new_base = re.sub(r'[<>:"/\\|?*]', "", parts[1].strip())
     pairs = [(f, os.path.join(os.path.dirname(f), f"{new_base}-{i:03d}{os.path.splitext(f)[1]}"))
              for i, f in enumerate(files, 1)]
+    collisions = [os.path.basename(d) for s, d in pairs if os.path.normcase(s) != os.path.normcase(d) and os.path.exists(d)]
+    if collisions:
+        return {"success": False, "message": f"Refusing to overwrite existing file(s): {', '.join(collisions[:5])}."}
     preview = "; ".join(f"{os.path.basename(s)} to {os.path.basename(d)}" for s, d in pairs[:4])
     extra = f", and {len(pairs) - 4} more the same way" if len(pairs) > 4 else ""
     msg = f"I'll rename {len(pairs)} files: {preview}{extra}. Should I go ahead?"
     return _gated(msg, lambda: _move_batch(pairs))
 
 
+_MAX_EXTRACT_FILES = 5000
+_MAX_EXTRACT_BYTES = 500 * 1024 * 1024
+
+
 def compress_files(parameter: str | None = None) -> dict:
     """compress_files|spec|folder-or-name? — files AND folders into a NEW zip;
-    never touches the sources. Second field is smart: if it's an existing
-    FOLDER it's the search root (the LLM often sends 'file|folder'), otherwise
-    it's the archive name. Ungated by design."""
+    never touches the sources. Rejects path traversal in archive name and
+    protected paths."""
     print(f"[compress_files] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     spec = parts[0].strip() if parts and parts[0] else None
+    if spec:
+        serr = _check_protected_path(spec, action_label="compress")
+        if serr:
+            return {"success": False, "message": serr}
     root, name = None, None
     for extra in (p.strip() for p in parts[1:] if p.strip()):
         maybe_dir, ferr = _resolve_folder(extra)
@@ -4866,14 +4946,27 @@ def compress_files(parameter: str | None = None) -> dict:
             root = maybe_dir          # "spec|folder" pattern
         else:
             name = extra              # "spec|archive-name" pattern
+    if root:
+        rerr = _check_protected_path(root, action_label="compress from")
+        if rerr:
+            return {"success": False, "message": rerr}
+    if name and (any(sep in name for sep in ("/", "\\")) or ".." in name or ":" in name):
+        return {"success": False, "message": f"Invalid archive name '{name}': path separators and '..' are not allowed."}
     targets, base, err = _resolve_targets(spec, root, include_dirs=True)
     if err:
         return {"success": False, "message": err}
+    for t in targets:
+        terr = _check_protected_path(t, action_label="compress")
+        if terr:
+            return {"success": False, "message": terr}
     if not name:
         name = (os.path.splitext(os.path.basename(targets[0]))[0] if len(targets) == 1 else "archive")
     if not name.lower().endswith(".zip"):
         name += ".zip"
     archive = os.path.join(base, name)
+    aerr = _check_protected_path(archive, action_label="create archive at")
+    if aerr:
+        return {"success": False, "message": aerr}
     if os.path.exists(archive):
         n = 2
         while os.path.exists(os.path.join(base, f"{name[:-4]}-{n}.zip")):
@@ -4883,9 +4976,11 @@ def compress_files(parameter: str | None = None) -> dict:
         with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
             for t in targets:
                 if os.path.isdir(t):
-                    for dirpath, _dirs, fnames in os.walk(t):
+                    for dirpath, _dirs, fnames in os.walk(t, followlinks=False):
                         for fn in fnames:
                             full = os.path.join(dirpath, fn)
+                            if os.path.islink(full):
+                                continue
                             zf.write(full, os.path.relpath(full, os.path.dirname(t)))
                 else:
                     zf.write(t, os.path.basename(t))
@@ -4896,13 +4991,15 @@ def compress_files(parameter: str | None = None) -> dict:
 
 def extract_files(parameter: str | None = None) -> dict:
     """extract_files|archive|dest? — extracts into a NEW folder named after
-    the archive; refuses to spill into a non-empty folder. Archive resolves
-    like other targets: full path, or name/partial name in the session folder."""
+    the archive; refuses protected destinations, zip-slip, and zip bombs."""
     print(f"[extract_files] called with parameter={parameter!r}")
     parts = (parameter or "").split("|")
     spec = parts[0].strip() if parts and parts[0] else None
     if not spec:
         return {"success": False, "message": "Which archive? Give me the zip name or path."}
+    serr = _check_protected_path(spec, action_label="extract")
+    if serr:
+        return {"success": False, "message": serr}
     hits, _, err = _resolve_targets(spec)
     if err:
         return {"success": False, "message": err}
@@ -4911,13 +5008,27 @@ def extract_files(parameter: str | None = None) -> dict:
     fpath = hits[0]
     if not zipfile.is_zipfile(fpath):
         return {"success": False, "message": f"{os.path.basename(fpath)} isn't a zip file — I can only extract zips for now."}
-    dest = (_normalize_path(parts[1]) if len(parts) > 1 and parts[1].strip()
+    raw_dest = parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+    if raw_dest:
+        rd_err = _check_protected_path(raw_dest, action_label="extract into")
+        if rd_err:
+            return {"success": False, "message": rd_err}
+    dest = (_normalize_path(raw_dest) if raw_dest
             else os.path.join(os.path.dirname(fpath), os.path.splitext(os.path.basename(fpath))[0]))
+    d_err = _check_protected_path(dest, action_label="extract into")
+    if d_err:
+        return {"success": False, "message": d_err}
     if os.path.isdir(dest) and os.listdir(dest):
         return {"success": False, "message": f"{dest} already exists and isn't empty — give me a different destination."}
     try:
         with zipfile.ZipFile(fpath) as zf:
-            names = zf.namelist()
+            infos = zf.infolist()
+            if len(infos) > _MAX_EXTRACT_FILES:
+                return {"success": False, "message": f"Refusing to extract: archive has {len(infos)} entries (limit {_MAX_EXTRACT_FILES})."}
+            total_bytes = sum(i.file_size for i in infos)
+            if total_bytes > _MAX_EXTRACT_BYTES:
+                return {"success": False, "message": f"Refusing to extract: uncompressed size exceeds safety limit ({_MAX_EXTRACT_BYTES // (1024 * 1024)} MB)."}
+            names = [i.filename for i in infos]
             # zip-slip guard: a malicious entry like ../../evil.dll would
             # escape dest via extractall. Resolve every member's real target
             # path and refuse the WHOLE extraction if any falls outside dest.
