@@ -407,10 +407,14 @@ RISKY_SHOPPING_PARAMS = frozenset({
 })
 
 RISKY_GITHUB_PARAMS = frozenset({
-    "create pull request", "merge pull request",
-    "close issue", "close pull request",
+    "create branch",
+    "commit", "commit file", "update file", "create file",
+    "create issue", "comment issue", "close issue",
+    "create pull request", "update pull request", "close pull request",
+    "merge pull request",
     "delete branch", "delete repo", "delete repository",
     "push", "force push",
+    "star repo", "unstar repo", "fork repo",
 })
 
 RISKY_VSCODE_PARAMS = frozenset({
@@ -548,6 +552,15 @@ def validate(action: str, parameter=None) -> Verdict:
             sub = fields[0].strip().lower().replace("_", " ")
             if sub == "clone repo" and len(fields) > 2 and fields[2].strip():
                 target_paths.append(fields[2].strip())
+            try:
+                import github_auth
+                allowed, _needs_confirm, gh_reason = github_auth.check_operation(
+                    sub, "|".join(fields[1:]) if len(fields) > 1 else None
+                )
+                if not allowed:
+                    return Verdict(BLOCK, (gh_reason,))
+            except Exception as e:
+                reasons.append(f"github policy check unavailable ({e!r}) — unverified")
     elif name == "office_control":
         if len(fields) >= 3:
             sub = fields[1].strip().lower().replace("_", " ")

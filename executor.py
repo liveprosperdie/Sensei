@@ -2988,7 +2988,15 @@ _gh_last_repos: list = []  # cards from the last "search repos" call
 
 
 def _gh_token() -> str | None:
-    return os.environ.get("GITHUB_TOKEN") or None
+    """Return GitHub App OAuth token from keyring (refreshing if needed),
+    falling back to GITHUB_TOKEN env var ONLY as a developer fallback.
+    """
+    try:
+        import github_auth
+        tok, _source = github_auth.get_token()
+        return tok
+    except Exception:
+        return os.environ.get("GITHUB_TOKEN") or None
 
 
 def _gh_api(path: str, method: str = "GET", body: dict | None = None):
@@ -3018,7 +3026,7 @@ def _gh_api(path: str, method: str = "GET", body: dict | None = None):
                         return False, "GitHub API rate limit hit — try again in a minute."
                 except Exception:
                     pass
-            return False, "GitHub API auth failed — GITHUB_TOKEN is invalid."
+            return False, "GitHub API auth failed — run `python -m github_auth connect` (or check developer GITHUB_TOKEN)."
         if resp.status_code == 403:
             return False, "GitHub API rate limit hit — try again in a minute."
         if resp.status_code == 404:
@@ -3148,6 +3156,18 @@ def github_control(action: str, parameter: str | None = None) -> dict:
 
     action = (action or "").strip().lower().replace("_", " ")
     global _gh_last_repos
+
+    # Enforce strict GitHub policy: allow only read, branches, commits to
+    # non-main branches, issues, and PRs. Keep non-destructive handoff for
+    # delete branch / delete repo (never performs any deletion).
+    if action not in ("delete branch", "delete repo", "delete repository"):
+        try:
+            import github_auth
+            allowed, _needs_confirm, gh_reason = github_auth.check_operation(action, parameter)
+            if not allowed:
+                return {"success": False, "message": gh_reason}
+        except Exception as e:
+            return {"success": False, "message": f"GitHub policy check failed: {e}"}
 
     def _current_repo() -> str | None:
         return _gh_repo_from_url(current_url)
