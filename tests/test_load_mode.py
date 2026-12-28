@@ -143,43 +143,33 @@ def test_light_uses_windows_voice_and_skips_warmup_while_heavy_warms_background(
     monkeypatch.delenv("AKIRA_TTS_CLOUD", raising=False)
     fake_engine = MagicMock()
 
-    # 1. In LIGHT mode: wait_for_kokoro_warmup returns immediately without joining,
-    #    and speak() uses Windows SAPI5 (pyttsx3) without calling Kokoro.
-    monkeypatch.setenv("AKIRA_LOAD_MODE", "light")
-    load_mode.current_mode()
-    slow_event = threading.Event()
-    t = threading.Thread(target=lambda: slow_event.wait(5.0), daemon=True)
-    t.start()
-    try:
-        with patch.object(claude_handler, "_kokoro_warmup_thread", t):
-            assert claude_handler.wait_for_kokoro_warmup(timeout=5.0) is False
+    # 1. Both LIGHT and HEAVY modes use Kokoro; Windows SAPI5 (pyttsx3) is fallback only when Kokoro fails.
+    for mode_name in ("light", "heavy"):
+        monkeypatch.setenv("AKIRA_LOAD_MODE", mode_name)
+        assert load_mode.current_mode() == mode_name
+        assert load_mode.summary()["voice_engine"] == "kokoro_cpu"
 
-        with patch.object(claude_handler, "_get_kokoro_pipeline", side_effect=AssertionError("Kokoro must not run in LIGHT")), \
+        done_event = threading.Event()
+        def _warm():
+            done_event.set()
+        t = threading.Thread(target=_warm, daemon=True)
+        t.start()
+        with patch.object(claude_handler, "_kokoro_warmup_thread", t), \
+             patch.object(claude_handler, "_kokoro_pipeline", object()), \
+             patch.object(claude_handler, "_kokoro_failed", False):
+            assert claude_handler.wait_for_kokoro_warmup(timeout=5.0) is True
+        assert done_event.is_set()
+
+        # When Kokoro fails, fall back to Windows pyttsx3
+        with patch.object(claude_handler, "_get_kokoro_pipeline", return_value=None), \
+             patch.object(claude_handler, "_kokoro_last_error", "simulated kokoro error"), \
              patch("claude_handler.pyttsx3") as mock_pyttsx3, \
              patch("soundfile.read", return_value=(np.zeros(400, dtype=np.float32), 22050)), \
              patch.object(claude_handler, "_play_tts_buffer") as mock_play:
             mock_pyttsx3.init.return_value = fake_engine
-            claude_handler.speak("Light mode Windows voice")
+            claude_handler.speak(f"Fallback in {mode_name}")
             assert claude_handler._last_tts_metrics["engine"] == "pyttsx3"
             mock_play.assert_called_once()
-
-        # 2. Transition LIGHT -> HEAVY while Kokoro is still warming in background:
-        #    warmup_kokoro_async triggers on transition, and speak() uses Windows pyttsx3 until ready.
-        with patch.object(claude_handler, "_kokoro_ready", False), \
-             patch.object(claude_handler, "_kokoro_failed", False), \
-             patch.object(claude_handler, "warmup_kokoro_async", return_value=t) as mock_warm, \
-             patch.object(claude_handler, "_kokoro_warmup_thread", t), \
-             patch("claude_handler.pyttsx3") as mock_pyttsx3, \
-             patch("soundfile.read", return_value=(np.zeros(400, dtype=np.float32), 22050)), \
-             patch.object(claude_handler, "_play_tts_buffer") as mock_play:
-            mock_pyttsx3.init.return_value = fake_engine
-            monkeypatch.setenv("AKIRA_LOAD_MODE", "heavy")
-            assert load_mode.current_mode() == load_mode.HEAVY
-            mock_warm.assert_called_once()
-            claude_handler.speak("Still warming")
-            assert claude_handler._last_tts_metrics["engine"] == "pyttsx3"
-    finally:
-        slow_event.set()
 
 
 def test_never_loads_8b_server_in_either_mode(monkeypatch):

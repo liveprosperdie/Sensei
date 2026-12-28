@@ -2645,31 +2645,11 @@ def warmup_kokoro_async(voice: str | None = None) -> threading.Thread | None:
 
 
 def wait_for_kokoro_warmup(timeout: float | None = 60.0) -> bool:
-    """Block until Kokoro startup warmup finishes (skipped immediately in LIGHT mode)."""
-    try:
-        import load_mode
-        if load_mode.is_light():
-            return False
-    except Exception:
-        pass
+    """Block until Kokoro startup warmup finishes (in both LIGHT and HEAVY modes)."""
     t = _kokoro_warmup_thread
     if t is not None and t.is_alive():
         t.join(timeout=timeout)
     return _kokoro_pipeline is not None or _kokoro_failed
-
-
-def _on_load_mode_change_tts(old_mode: str, new_mode: str) -> None:
-    """On LIGHT -> HEAVY, warm Kokoro in the background while Windows voice serves."""
-    if new_mode == "heavy" and not is_kokoro_ready() and not _kokoro_failed:
-        print("[TTS] Load mode switched LIGHT -> HEAVY: warming Kokoro in background (using Windows voice until ready).")
-        warmup_kokoro_async()
-
-
-try:
-    import load_mode as _lm_tts
-    _lm_tts.register_listener(_on_load_mode_change_tts)
-except Exception:
-    pass
 
 
 def stop_speaking() -> None:
@@ -2922,19 +2902,11 @@ def speak(text: str, private: bool = False) -> None:
         except Exception as e:
             print(f"[TTS] Opt-in Edge-TTS failed ({e}) — trying local TTS")
 
-    # 2. Load-mode aware local TTS:
-    #    - LIGHT mode: Windows SAPI5 (pyttsx3) immediately, no Kokoro CPU load.
-    #    - HEAVY mode while Kokoro is warming in background: Windows SAPI5 until ready.
-    #    - HEAVY mode when ready: Local Kokoro 82M on CPU (cached replies + short sentences).
-    try:
-        import load_mode as _lm_speak
-        in_light_mode = _lm_speak.is_light()
-    except Exception:
-        in_light_mode = False
-
-    if not in_light_mode and is_kokoro_warming() and (_get_kokoro_pipeline is _ORIG_GET_KOKORO_PIPELINE):
+    # 2. Local Kokoro 82M on CPU in BOTH LIGHT and HEAVY modes.
+    #    Windows SAPI5 (pyttsx3) is used only if Kokoro fails (logging why).
+    if is_kokoro_warming() and (_get_kokoro_pipeline is _ORIG_GET_KOKORO_PIPELINE):
         print("[TTS] Kokoro still warming in background — using local Windows pyttsx3 until ready.")
-    elif not in_light_mode:
+    else:
         kokoro_voice = (os.environ.get("AKIRA_KOKORO_VOICE") or _KOKORO_DEFAULT_VOICE).strip() or _KOKORO_DEFAULT_VOICE
         cache_key = (kokoro_voice, _normalize_cache_key(text))
         cached = None

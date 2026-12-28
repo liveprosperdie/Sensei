@@ -337,11 +337,9 @@ def startup_voice(
         vad_thread = threading.Thread(target=_vad_listener, daemon=True)
         vad_thread.start()
 
-    # Load and warm Kokoro TTS in the background only in HEAVY mode (LIGHT uses Windows voice)
+    # Load and warm Kokoro TTS in the background in both load modes
     try:
-        import load_mode
-        if load_mode.is_heavy():
-            claude_handler.warmup_kokoro_async()
+        claude_handler.warmup_kokoro_async()
     except Exception as e:
         print(f"[TTS] background warmup skipped: {e}")
 
@@ -2080,13 +2078,9 @@ def _process_command(text: str, inject_context: bool = False) -> bool:
 if __name__ == "__main__":
     _init_avatar()
     try:
-        import load_mode
         startup_info = startup_voice(calibrate_duration_s=4.0, download_oww_models=True, start_vad_thread=True)
-        if load_mode.is_heavy():
-            print("[TTS] Waiting for Kokoro warmup before listening...")
-            claude_handler.wait_for_kokoro_warmup(timeout=60.0)
-        else:
-            print("[TTS] Load mode LIGHT: using Windows voice immediately (skipping Kokoro warmup).")
+        print("[TTS] Waiting for Kokoro warmup before listening...")
+        claude_handler.wait_for_kokoro_warmup(timeout=60.0)
     except Exception as _boot_err:
         print(f"[voice] Startup failed: {_boot_err}")
         _cleanup_avatar()

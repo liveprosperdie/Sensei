@@ -11,9 +11,10 @@ Key invariants:
    3.0/4.0 GB free RAM) and a 15-second hold delay.
 4. Manual override via AKIRA_LOAD_MODE ("light" | "heavy" | "auto") or
    set_override().
-5. LIGHT: Windows SAPI5 voice (pyttsx3), background file indexing paused.
-   HEAVY: Kokoro CPU voice (Windows voice while warming), background indexing active.
-   The 8B local llama-server is NEVER loaded in either mode.
+5. Kokoro CPU voice is used in BOTH LIGHT and HEAVY modes (Windows SAPI5
+   pyttsx3 is used only if Kokoro fails, logging why). LIGHT only pauses
+   background file indexing. The 8B local llama-server is NEVER loaded in
+   either mode.
 """
 
 from __future__ import annotations
@@ -272,7 +273,7 @@ class LoadModeController:
         return {
             "mode": mode,
             "override": override or AUTO,
-            "voice_engine": "windows_sapi5" if mode == LIGHT else "kokoro_cpu",
+            "voice_engine": "kokoro_cpu",
             "indexing": "paused" if mode == LIGHT else "active",
             "local_8b": "disabled",
             "external_cpu_pct": sample.external_cpu_pct if sample else None,
