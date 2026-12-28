@@ -131,11 +131,20 @@ def test_transcribe_command_retries_groq_api_key_2_on_rate_limit(monkeypatch):
             c.audio.transcriptions.create.return_value = SimpleNamespace(text="YouTube pe lofi chalao")
         return c
 
+    import builtins
+    real_import = builtins.__import__
+
+    def _forbid_whisper(name, *args, **kwargs):
+        if name == "whisper" or name.startswith("whisper."):
+            raise AssertionError("local Whisper must never be imported or loaded")
+        return real_import(name, *args, **kwargs)
+
     audio = np.ones(16000, dtype=np.float32)
     with patch.object(akira, "Groq", side_effect=fake_groq), \
          patch("egress.check"), \
-         patch.object(akira, "_transcribe_local", side_effect=AssertionError("local Whisper must not run")):
+         patch.object(builtins, "__import__", side_effect=_forbid_whisper):
         result = akira.transcribe_command(audio)
+    assert not hasattr(akira, "_transcribe_local")
 
     assert result == "YouTube pe lofi chalao"
     assert used_keys == ["key-1", "key-2"]
@@ -240,12 +249,21 @@ def test_transcribe_command_no_local_fallback_on_groq_error(monkeypatch):
     fake_client.audio.transcriptions.create.side_effect = RuntimeError("Groq 500")
     audio = np.ones(16000, dtype=np.float32)
 
+    import builtins
+    real_import = builtins.__import__
+
+    def _forbid_whisper(name, *args, **kwargs):
+        if name == "whisper" or name.startswith("whisper."):
+            raise AssertionError("local Whisper must never be imported or loaded")
+        return real_import(name, *args, **kwargs)
+
     with patch.object(akira, "Groq", return_value=fake_client), \
          patch.object(akira, "groq_client", fake_client), \
          patch("egress.check"), \
          patch.object(akira, "speak_and_wait") as mock_speak, \
-         patch.object(akira, "_transcribe_local", side_effect=AssertionError("local Whisper must not run")):
+         patch.object(builtins, "__import__", side_effect=_forbid_whisper):
         res = akira.transcribe_command(audio)
+    assert not hasattr(akira, "_transcribe_local")
 
     assert res == ""
     mock_speak.assert_called_once()

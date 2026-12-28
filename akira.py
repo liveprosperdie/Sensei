@@ -603,7 +603,6 @@ def record_command(
     )
 
 
-_local_whisper_models: dict[str, object] = {}
 _stt_notice_shown = False
 
 
@@ -625,45 +624,6 @@ def _show_stt_notice_once() -> None:
         _stt_notice_shown = True
     print("[PRIVACY NOTICE] Voice audio is sent to Groq (whisper-large-v3) for cloud transcription.")
     print("[PRIVACY NOTICE] To run speech transcription purely locally on device, set AKIRA_STT_CLOUD=0.")
-
-
-def _get_local_whisper_model(model_name: str | None = None):
-    """Lazy load local multilingual openai-whisper model on CPU (default: 'base')."""
-    name = (model_name or os.environ.get("AKIRA_LOCAL_WHISPER_MODEL", "base")).strip() or "base"
-    if name not in _local_whisper_models:
-        import whisper
-        try:
-            _local_whisper_models[name] = whisper.load_model(name, device="cpu")
-        except TypeError:
-            _local_whisper_models[name] = whisper.load_model(name)
-    return _local_whisper_models[name]
-
-
-def _normalize_audio_f32(audio) -> np.ndarray:
-    """Convert raw PCM int16/float array to mono float32 in [-1.0, 1.0]."""
-    arr = np.asarray(audio, dtype=np.float32)
-    if arr.ndim > 1:
-        arr = np.mean(arr, axis=1).astype(np.float32)
-    if arr.size > 0 and float(np.max(np.abs(arr))) > 1.5:
-        arr = (arr / 32768.0).astype(np.float32)
-    return arr
-
-
-def _transcribe_local(audio_or_path, model_name: str | None = None) -> str:
-    """Transcribe in-memory audio (zero files written) or path locally on CPU.
-
-    Uses multilingual Whisper without locking language='en' so both English and
-    Hinglish commands transcribe cleanly.
-    """
-    model = _get_local_whisper_model(model_name=model_name)
-    if isinstance(audio_or_path, (str, os.PathLike)):
-        audio_data, _sr = sf.read(str(audio_or_path), dtype="float32")
-        audio_f32 = _normalize_audio_f32(audio_data)
-    else:
-        audio_f32 = _normalize_audio_f32(audio_or_path)
-    res = model.transcribe(audio_f32, fp16=False, task="transcribe")
-    raw = (res.get("text") or "").strip()
-    return audio_pipeline.clean_transcription_text(raw)
 
 
 def transcribe_command(audio: np.ndarray) -> str:

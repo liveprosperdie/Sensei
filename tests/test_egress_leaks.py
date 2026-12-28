@@ -1013,13 +1013,22 @@ def test_stt_groq_failure_no_secondary_cloud_or_local_whisper(tmp_path, monkeypa
     fake_client = MagicMock()
     fake_client.audio.transcriptions.create.side_effect = RuntimeError("Groq 429 Rate limit")
 
+    import builtins
+    real_import = builtins.__import__
+
+    def _forbid_whisper(name, *args, **kwargs):
+        if name == "whisper" or name.startswith("whisper."):
+            raise AssertionError("local Whisper must never be imported or loaded")
+        return real_import(name, *args, **kwargs)
+
     with EgressCapture() as cap, \
          patch.object(akira, "Groq", return_value=fake_client), \
          patch.object(akira, "speak_and_wait"), \
-         patch.object(akira, "_transcribe_local") as mock_local:
+         patch.object(builtins, "__import__", side_effect=_forbid_whisper):
         text = akira.transcribe_command(audio)
         assert text == ""
-        mock_local.assert_not_called()
+        assert not hasattr(akira, "_transcribe_local")
+        assert not hasattr(akira, "_local_whisper_models")
         assert len(cap.cloud_events) == 0
 
 
