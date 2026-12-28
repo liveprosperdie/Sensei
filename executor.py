@@ -1219,11 +1219,21 @@ def youtube_control(parameter: str) -> str:
     param = param_raw.lower()
 
     # Support optional explicit tab handle in parameter e.g. "like|CDwindow-..."
+    # Only treat parts[1] as a tab handle if it actually looks like a Chrome handle
+    # or matches a real open window handle; otherwise "play|bekhauf" -> "play bekhauf".
     tab_override = None
     if "|" in param_raw:
         parts = param_raw.split("|", 1)
-        param = parts[0].strip().lower()
-        tab_override = parts[1].strip()
+        left, right = parts[0].strip().lower(), parts[1].strip()
+        handles = getattr(browser, "window_handles", None) or []
+        if right.startswith("CDwindow-") or right in handles:
+            param = left
+            tab_override = right
+        elif left in ("play", "search", "search and play", "search and pick"):
+            param = f"{left} {right}".strip()
+        else:
+            param = left
+            tab_override = right
 
     target_handle = tab_override or getattr(browser, "_youtube_target_tab", None) or _last_youtube_tab_handle
 

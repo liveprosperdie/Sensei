@@ -60,44 +60,70 @@ def _run_step(step_obj: dict, confirmed: bool = False):
     return action_router.run_guarded(step_obj, _exec, confirmed=confirmed)
 
 
-def _print_result(result) -> None:
-    if isinstance(result, dict):
-        msg = result.get("message") or result.get("confirm_message")
-        if msg:
-            print(f"   Result: {msg}")
-    elif result:
-        print(f"   Result: {result}")
+def _result_succeeded(res) -> bool:
+    if isinstance(res, dict):
+        if res.get("success") is False:
+            return False
+        if res.get("needs_confirmation") or res.get("needs_click_confirmation"):
+            return False
+        return bool(res.get("success", True))
+    if isinstance(res, str):
+        return not res.startswith(_akira_mod.FAILURE_PREFIXES)
+    return res is not None
 
 
-def _handle_executed(step_obj: dict, outcome) -> None:
-    """Show a finished step. A self-gating action (move/organize/rename/sleep/
-    close...) returns needs_confirmation INSTEAD of acting: the user's REAL reply
-    is asked here, and only a 'y' runs its closure — through the router again."""
+def _result_text(res) -> str:
+    if isinstance(res, dict):
+        return str(res.get("message") or res.get("confirm_message") or "")
+    return str(res or "")
+
+
+def _handle_executed(step_obj: dict, outcome) -> tuple[bool, str]:
+    """Show a finished step. NEVER claim success unless the executor returned success.
+
+    A self-gating action (move/organize/rename/sleep/close...) returns
+    needs_confirmation INSTEAD of acting: the user's REAL reply is asked here,
+    and only a 'y' runs its closure — through the router again.
+    """
     res = outcome.result
     if isinstance(res, dict) and callable(res.get("_execute")) and (
             res.get("needs_confirmation") or res.get("needs_click_confirmation")):
         prompt = (res.get("confirm_message") or res.get("message")
                   or (f"Are you sure you want to click '{res.get('element_text')}'?"
-                      if res.get("needs_click_confirmation") else "Please confirm."))
+                      if res.get("needs_click_confirmation") else _akira_mod._confirmation_prompt([step_obj])))
         print(f"\n❓ Confirmation Required: {prompt}")
         if input("   Approve execution? [y/N]: ").strip().lower() in _YES:
             done = action_router.run_guarded(
                 {"action": step_obj["action"], "parameter": step_obj.get("parameter")},
                 res["_execute"], confirmed=True)
             if done.executed:
-                print("✅ Done!")
-                _print_result(done.result)
-            else:
-                print("🚫 Guard blocked even after confirmation.")
-        else:
-            print("   Action cancelled.")
-        return
-    print(f"✅ Executed {step_obj['action']} successfully!")
-    _print_result(res)
+                ok = _result_succeeded(done.result)
+                txt = _result_text(done.result) or ("Done." if ok else "Action did not succeed.")
+                print(f"{'✅' if ok else '❌'} {txt}")
+                return ok, txt
+            msg = "Guard blocked even after confirmation."
+            print(f"🚫 {msg}")
+            return False, msg
+        msg = "Action cancelled."
+        print(f"   {msg}")
+        return False, msg
+
+    ok = _result_succeeded(res)
+    txt = _result_text(res) or (f"Executed {step_obj['action']}." if ok else f"{step_obj['action']} failed.")
+    if ok:
+        print(f"✅ Executed {step_obj['action']}: {txt}")
+    else:
+        print(f"❌ {step_obj['action']} failed: {txt}")
+    return ok, txt
 
 
-def handle_utterance(user_input: str, session_id: str = "text_mode") -> None:
-    """One text turn through the SAME pipeline as the voice loop."""
+def handle_utterance(user_input: str, session_id: str = "text_mode") -> dict:
+    """One text turn through the SAME pipeline as the voice loop.
+
+    Never prints optimistic 'Opening...' / 'Playing...' before execution succeeds.
+    Records every turn into routing_pipeline so follow-ups ('more detailed',
+    'not this') work identically in voice and text.
+    """
     global _turn_counter
     _turn_counter += 1
 
@@ -111,17 +137,24 @@ def handle_utterance(user_input: str, session_id: str = "text_mode") -> None:
     elapsed_head = (time.time() - start_time) * 1000
 
     if not isinstance(response_json, dict) or not response_json:
-        print("❌ Failed to get a routing result.")
-        return
+        msg = "Failed to get a routing result."
+        print(f"❌ {msg}")
+        routing_pipeline.record_turn(session_id, user_input, msg)
+        return {"mode": "error", "actions": [], "result": msg}
 
     mode = response_json.get("mode") or "conversation"
     print(f"⚡ [2/3] Mode: {str(mode).upper()} ({elapsed_head:.1f}ms)")
 
     if mode == "conversation":
-        print(f"\n🗣️ Akira: {response_json.get('response', '')}")
-        return
+        reply_text = response_json.get("response", "")
+        print(f"\n🗣️ Akira: {reply_text}")
+        routing_pipeline.record_turn(
+            session_id, user_input, reply_text,
+            private=bool(response_json.get("_private_reply")),
+        )
+        return {"mode": "conversation", "actions": [], "result": reply_text}
     if mode != "command":
-        return
+        return {"mode": mode, "actions": [], "result": ""}
 
     actions = _normalize_actions(response_json)
     print(f"📋 Actions Identified ({len(actions)}): {actions}")
@@ -136,12 +169,10 @@ def handle_utterance(user_input: str, session_id: str = "text_mode") -> None:
     for gn in gated_notes:
         print(f"   [guard_envelope] {gn}")
 
-    reply_spoken = envelope.get("response") or response_json.get("response")
-    if reply_spoken:
-        print(f"🗣️ Akira: {reply_spoken}")
-
     safe_actions = envelope.get("actions") or []
     pending_actions = envelope.get("pending_actions") or []
+    recorded_actions: list[dict] = []
+    outcome_texts: list[str] = list(gated_notes)
 
     for act in safe_actions:
         action_name = act.get("action")
@@ -155,6 +186,7 @@ def handle_utterance(user_input: str, session_id: str = "text_mode") -> None:
 
         guard_start = time.time()
         step_obj = {"action": action_name, "parameter": param}
+        recorded_actions.append(step_obj)
         outcome = _run_step(step_obj)
         guard_elapsed = (time.time() - guard_start) * 1000
 
@@ -163,36 +195,62 @@ def handle_utterance(user_input: str, session_id: str = "text_mode") -> None:
             print(f"   Reasons: {'; '.join(outcome.verdict.reasons)}")
 
         if outcome.executed:
-            _handle_executed(step_obj, outcome)
+            _ok, txt = _handle_executed(step_obj, outcome)
+            outcome_texts.append(txt)
         elif outcome.verdict.decision == "block":
-            print("🚫 Action BLOCKED by Guard — not running.")
+            why = "; ".join(outcome.verdict.reasons) or "blocked by Guard"
+            msg = f"Action BLOCKED by Guard ({why}) — not running."
+            print(f"🚫 {msg}")
+            outcome_texts.append(msg)
         else:
-            reasons_str = '; '.join(outcome.verdict.reasons) if outcome.verdict.reasons else "Guard flagged this action."
-            prompt_msg = response_json.get("confirmation_message") or f"Guard flagged: {reasons_str}"
+            prompt_msg = _akira_mod._confirmation_prompt([step_obj])
             print(f"\n❓ Confirmation Required: {prompt_msg}")
             if input("   Approve execution? [y/N]: ").strip().lower() in _YES:
                 print(f"🚀 Executing confirmed action '{action_name}'...")
                 confirm_outcome = _run_step(step_obj, confirmed=True)
                 if confirm_outcome.executed:
-                    _handle_executed(step_obj, confirm_outcome)
+                    _ok, txt = _handle_executed(step_obj, confirm_outcome)
+                    outcome_texts.append(txt)
                 else:
-                    print("🚫 Guard blocked even after confirmation.")
+                    msg = "Guard blocked even after confirmation."
+                    print(f"🚫 {msg}")
+                    outcome_texts.append(msg)
             else:
+                msg = f"Cancelled: {prompt_msg}"
                 print("   Action cancelled.")
+                outcome_texts.append(msg)
 
     if pending_actions:
-        prompt_msg = envelope.get("confirmation_message") or "Dangerous action requires confirmation."
+        prompt_msg = envelope.get("confirmation_message") or _akira_mod._confirmation_prompt(pending_actions)
         print(f"\n❓ Safety-Net Confirmation Required: {prompt_msg}")
         if input("   Approve execution? [y/N]: ").strip().lower() in _YES:
             for act in pending_actions:
                 step_obj = {"action": act.get("action"), "parameter": act.get("parameter")}
+                recorded_actions.append(step_obj)
                 confirm_outcome = _run_step(step_obj, confirmed=True)
                 if confirm_outcome.executed:
-                    _handle_executed(step_obj, confirm_outcome)
+                    _ok, txt = _handle_executed(step_obj, confirm_outcome)
+                    outcome_texts.append(txt)
                 else:
-                    print(f"🚫 Guard blocked '{step_obj['action']}' even after confirmation.")
+                    msg = f"Guard blocked '{step_obj['action']}' even after confirmation."
+                    print(f"🚫 {msg}")
+                    outcome_texts.append(msg)
         else:
+            for act in pending_actions:
+                recorded_actions.append({"action": act.get("action"), "parameter": act.get("parameter")})
+            msg = f"Cancelled ({prompt_msg})"
             print("   Pending action(s) cancelled.")
+            outcome_texts.append(msg)
+
+    final_text = " ".join(t for t in outcome_texts if t).strip()
+    if final_text:
+        print(f"\n🗣️ Akira: {final_text}")
+    routing_pipeline.record_turn(
+        session_id, user_input, final_text,
+        actions=recorded_actions,
+        private=bool(response_json.get("_private_reply")),
+    )
+    return {"mode": "command", "actions": recorded_actions, "result": final_text}
 
 
 def main():

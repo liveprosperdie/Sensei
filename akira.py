@@ -508,13 +508,12 @@ def _expand_deliberation(steps: list[dict]) -> tuple[list[dict], str | None]:
 
 
 def _confirmation_prompt(unsafe: list[dict]) -> str:
-    """Confirmation wording for the safety net's own fallback.
+    """Build a crisp confirmation question that ALWAYS names the action and target.
 
-    Only used when the LLM failed to supply a confirmation_message. For
-    clear_temp_files the generic "are you sure?" is not good enough — the user
-    must hear WHICH folders are about to be emptied, so the read-only preview
-    is used to name them (and their real size) before anything is deleted.
+    Examples: "Close Brave?", "Put your PC to sleep?", "Delete notes.txt?".
     """
+    if not unsafe:
+        return "Just confirming before I do that."
     if any(a.get("action") == "clear_temp_files" for a in unsafe):
         try:
             preview = system_control.preview_temp_cleanup()
@@ -523,14 +522,70 @@ def _confirmation_prompt(unsafe: list[dict]) -> str:
                         " Nothing in your documents, photos, or downloads is touched. Go ahead?")
         except Exception as e:
             print(f"[handle_response] temp preview failed: {e}")
-        return ("This clears only your Windows temp and prefetch folders — "
-                "nothing in your documents, photos, or downloads. Go ahead?")
-    return "Just confirming before I do that."
+        return ("Clear Windows temp and prefetch folders? "
+                "Nothing in your documents, photos, or downloads is touched.")
+
+    first = unsafe[0]
+    act = str(first.get("action") or "").strip().lower()
+    param = str(first.get("parameter") or "").strip()
+    target = param.split("|")[0].strip() if param else ""
+
+    if act == "close_application":
+        return f"Close {target.title()}?" if target else "Close the active window?"
+    if act == "sleep_pc":
+        return "Put your PC to sleep?"
+    if act in ("shutdown_pc", "shutdown"):
+        return "Shut down your PC?"
+    if act in ("restart_pc", "restart"):
+        return "Restart your PC?"
+    if act in ("hibernate_pc", "hibernate"):
+        return "Hibernate your PC?"
+    if act == "sign_out":
+        return "Sign out of Windows?"
+    if act == "delete_files":
+        return f"Delete {target}?" if target else "Delete those files?"
+    if act == "write_file":
+        return f"Overwrite {target}?" if target else "Overwrite that file?"
+    if act == "edit_file":
+        return f"Edit {target}?" if target else "Edit that file?"
+    if act in ("move_files", "organize_files"):
+        parts = [p.strip() for p in param.split("|") if p.strip()]
+        if len(parts) >= 2:
+            return f"Move {parts[0]} to {parts[1]}?"
+        return f"Move {target}?" if target else "Move those files?"
+    if act == "organize_folder":
+        return f"Organize {target}?" if target else "Organize that folder?"
+    if act == "bulk_rename_files":
+        return f"Bulk rename {target}?" if target else "Bulk rename those files?"
+    if act == "kill_process":
+        return f"Force-kill {target}?" if target else "Force-kill that process?"
+    if act == "forget":
+        return f"Forget saved note matching '{target}'?" if target else "Forget that saved note?"
+    if act == "wipe_all_memory":
+        return "Wipe all saved memory?"
+    if act == "empty_recycle_bin":
+        return "Open the Recycle Bin to empty it?"
+    if act == "clear_browser_cache":
+        return f"Open clear-cache settings for {target or 'your browser'}?"
+    if act == "run_disk_cleanup":
+        return "Open Windows Disk Cleanup?"
+    if act == "set_volume":
+        return f"Set volume to {target}?" if target else "Change volume?"
+    if act == "github_control":
+        parts = [p.strip() for p in param.split("|") if p.strip()]
+        sub = parts[0] if parts else "action"
+        arg = parts[1] if len(parts) > 1 else ""
+        return f"GitHub: {sub} '{arg}'?" if arg else f"GitHub: {sub}?"
+
+    label = act.replace("_", " ").capitalize() or "Run this action"
+    return f"{label} {target}?" if target else f"{label}?"
 
 
 FAILURE_PREFIXES = (
     "I couldn't find", "Couldn't click", "Couldn't find",
     "Skipped", "Something went wrong", "Unknown action",
+    "Blocked", "Invalid", "Refusing", "Closing all",
+    "I didn't run", "Target tab lost", "Couldn't",
 )
 
 # Boot fingerprint — makes stale-process / wrong-file / wrong-BRANCH issues
@@ -1253,7 +1308,7 @@ def guard_action_envelope(response: dict) -> tuple[dict, list[str]]:
 
     # 2. Extract and normalize incoming actions_to_run
     raw_actions = response.get("actions") or []
-    if not raw_actions and response.get("action"):
+    if not raw_actions and not existing_pending and response.get("action"):
         raw_actions = [{"action": response["action"], "parameter": response.get("parameter")}]
 
     normalized_actions: list[dict] = []
@@ -1291,8 +1346,14 @@ def guard_action_envelope(response: dict) -> tuple[dict, list[str]]:
         else:
             print(f"[guard_action_envelope] safety net gating step {first_gated_idx + 1}/{len(actions_to_run)}: {gated_step['action']}")
 
-    # Total pending actions = any pre-existing pending + gated actions
-    all_pending = existing_pending + gated_and_remaining
+    # Total pending actions = any pre-existing pending + gated actions (deduplicated)
+    all_pending: list[dict] = []
+    _seen_pending: set[tuple[str, str]] = set()
+    for step in existing_pending + gated_and_remaining:
+        key = (str(step.get("action") or "").strip().lower(), str(step.get("parameter") or "").strip())
+        if key not in _seen_pending:
+            _seen_pending.add(key)
+            all_pending.append(step)
 
     if all_pending:
         response["confirmation_required"] = True
@@ -1301,7 +1362,11 @@ def guard_action_envelope(response: dict) -> tuple[dict, list[str]]:
         response.pop("action", None)
         response.pop("parameter", None)
         response.pop("pending_action", None)
-        if not response.get("confirmation_message"):
+        existing_msg = (response.get("confirmation_message") or "").strip()
+        first_target = str(all_pending[0].get("parameter") or "").split("|")[0].strip().lower()
+        # Require the confirmation message to actually name the target (or use our
+        # action+target formatter when missing or generic like "Are you sure?").
+        if not existing_msg or (first_target and first_target not in existing_msg.lower()):
             response["confirmation_message"] = _confirmation_prompt([all_pending[0]])
         if not safe_prefix:
             response["response"] = response["confirmation_message"]
@@ -1586,6 +1651,19 @@ def handle_response(response: dict, user_text: str = "") -> bool:
         except Exception:
             pass
 
+    # Record turn in shared recent-turn buffer (voice + text) so follow-ups like
+    # "more detailed" or "not this" refer to the last reply.
+    try:
+        routing_pipeline.record_turn(
+            globals().get("_active_session_id") or "default_session",
+            user_text or "",
+            response.get("response", ""),
+            actions=response.get("actions") or response.get("pending_actions"),
+            private=bool(response.get("_private_reply")),
+        )
+    except Exception:
+        pass
+
     # Persist conversational turn to long-term memory log
     try:
         import memory_control
@@ -1608,6 +1686,10 @@ def handle_response(response: dict, user_text: str = "") -> bool:
     if response.get("end_session"):
         flush_stream()
         claude_handler.clear_history()
+        try:
+            routing_pipeline.clear_recent_turns(globals().get("_active_session_id") or "default_session")
+        except Exception:
+            pass
         # drop the focus note / mentioned notes with the conversation history,
         # so the next session doesn't inherit a stale note target
         obsidian_context.reset()

@@ -908,7 +908,7 @@ You are Akira (also called Sensei), an intelligent, highly responsive, voice-fir
 - Audio-First Voice: Your 'response' string is directly spoken aloud to the user via Text-to-Speech (TTS). Keep spoken acknowledgments clean, natural, and punchy (1 to 2 sentences).
 - ZERO MARKDOWN in Spoken Voice: NEVER include markdown asterisks (**bold**), bullet points, numbered lists, backticks, emojis, or code blocks in the 'response' field.
 - Multi-Action Synthesis: When the user requests compound, chained, or multi-step tasks (e.g. "Turn the volume up and check my calendar", "Mute audio, open Spotify, and play lofi beats"), you MUST synthesize ALL actions in sequence into the "actions" array. NEVER drop subsequent actions!
-- Context-Aware Clipboard & Apps: Use [LAST ASSISTANT RESPONSE] to copy what was previously said to clipboard. Use [CONTEXT DELTA] to resolve active windows, open tabs, or relative references like "this tab" or "that file".
+- Context-Aware Clipboard & Apps: Use [RECENT TURNS] and [LAST ASSISTANT RESPONSE] to resolve follow-ups like "more detailed", "not this", "try another", or copying what was previously said. Use [CONTEXT DELTA] to resolve active windows, open tabs, or relative references like "this tab" or "that file".
 
 ### MANDATORY CHAIN SAFETY RULES (GENERATION-TIME CONSTRAINTS)
 1. NEVER chain 'download_image' in the same turn as 'search_image'. 'search_image' shows candidate images to the user; downloading must only happen in a subsequent turn after the user picks one.
@@ -917,8 +917,9 @@ You are Akira (also called Sensei), an intelligent, highly responsive, voice-fir
 4. Parameter formats MUST match the required pipe-separated shape.
 5. ACTION PRIMACY: When the user asks to perform an actionable task (create, open, write, search, play, minimize, or adjust something on the PC), you MUST output mode: "command" with the real action(s). NEVER output mode: "conversation" saying you will do it — emit the concrete command actions.
 6. DANGEROUS & GATED ACTIONS (CONFIRMATION):
-   - Destructive actions (such as 'close_application', 'shutdown_pc', 'restart_pc', 'hibernate_pc', 'clear_temp_files', 'empty_recycle_bin', 'delete_files', 'move_files') require confirmation.
-   - When confirmation is needed, put those dangerous steps in the "pending_actions" array, set "confirmation_required": true, and provide a clear "confirmation_message".
+   - Destructive actions (such as 'close_application', 'sleep_pc', 'shutdown_pc', 'restart_pc', 'hibernate_pc', 'clear_temp_files', 'empty_recycle_bin', 'delete_files', 'move_files') require confirmation.
+   - When confirmation is needed, put those dangerous steps in the "pending_actions" array, set "confirmation_required": true, and provide a short "confirmation_message" that ALWAYS names the action and target (e.g. "Close Brave?", "Put your PC to sleep?", "Delete notes.txt?").
+   - REFUSE "close all apps" / "close everything" / "sab apps band karo": NEVER pick one app to close — emit mode: "conversation" explaining you can't close all apps at once for safety and asking which specific app to close.
    - Safe actions preceding a dangerous step remain in the "actions" array so they run immediately.
 8. LONG CONTENT GENERATION & SPREADSHEETS:
    - Google Drive / Google Docs: When the user asks to write/draft/create a document in Google Drive ("in my drive", "on drive", "google doc", "doc in drive", "create a drive doc"):
@@ -935,7 +936,7 @@ You are Akira (also called Sensei), an intelligent, highly responsive, voice-fir
    - NEVER open a new tab unless the user explicitly says "new tab" or "different tab".
    - TAB REUSE: If YouTube, Amazon, Spotify, Netflix, or any requested website is ALREADY open (check [CONTEXT DELTA] or open windows/tabs), DO NOT emit 'open_site_tab' or 'new_tab'!
      * If user says "Open YouTube" and YouTube is open: emit 'switch_tab' with parameter "youtube".
-     * If user says "Play X on YouTube" or "Search X on YouTube": emit direct site action ONLY ('youtube_control|play X' or 'youtube_control|search X'). NEVER emit 'open_site_tab' or 'new_tab'!
+     * If user says "Play X on YouTube", "Search X on YouTube", or Hinglish "youtube pe X chalao" / "youtube par X bajao": emit direct site action ONLY ('youtube_control' with space-separated parameter 'play <query>' or 'search <query>', NEVER 'play|<query>', NEVER 'open_site_tab' or 'new_tab')!
      * For Amazon: emit 'switch_tab|amazon' or 'site_search|amazon|<query>'.
 
 ### COMMON ACTION PATTERNS:
@@ -989,8 +990,14 @@ User: "Write a detailed document on quantum computing in my Google Drive"
 User: "Write a detailed Word document on reinforcement learning in Downloads"
 {{"mode": "command", "actions": [{{"action": "office_control", "parameter": "word|generate|Reinforcement Learning|Write a comprehensive overview of reinforcement learning|detailed"}}], "response": "Creating a detailed Word document on reinforcement learning in your Downloads folder."}}
 
+User: "youtube pe bekhauf chalao"
+{{"mode": "command", "actions": [{{"action": "youtube_control", "parameter": "play bekhauf"}}], "response": "Playing bekhauf on YouTube."}}
+
+User: "close all apps"
+{{"mode": "conversation", "response": "I can't close all apps at once for safety. Tell me which specific app you want to close."}}
+
 User: "Close Excel and open Spotify"
-{{"mode": "command", "actions": [{{"action": "open_application", "parameter": "spotify"}}], "pending_actions": [{{"action": "close_application", "parameter": "excel"}}], "confirmation_required": true, "confirmation_message": "Opening Spotify. Would you like me to close Excel as well?", "response": "Opening Spotify. Should I close Excel too?"}}
+{{"mode": "command", "actions": [{{"action": "open_application", "parameter": "spotify"}}], "pending_actions": [{{"action": "close_application", "parameter": "excel"}}], "confirmation_required": true, "confirmation_message": "Close Excel?", "response": "Opening Spotify. Close Excel?"}}
 
 User: "Organize my Downloads folder"
 {{"mode": "command", "actions": [], "pending_actions": [{{"action": "organize_folder", "parameter": "%USERPROFILE%\\Downloads"}}], "confirmation_required": true, "confirmation_message": "Would you like me to sort loose files in your Downloads folder into categorized subfolders?", "response": "I can organize your Downloads folder. Would you like me to proceed?"}}
@@ -1045,22 +1052,24 @@ def get_routing_metrics() -> dict[str, Any]:
 
 
 _ACTION_CLAIM_PATTERNS = re.compile(
-    r"\b(?:i(?:'ve| have)? (?:saved|created|written|downloaded|deleted|moved|opened|closed|set|updated|generated)\b.*?\b(?:file|folder|document|spreadsheet|downloads?|desktop|window)\b)|"
+    r"\b(?:i(?:'ve| have| am|'m)?\s+(?:saved|created|written|downloaded|deleted|moved|opened|closed|launched|started|played|paused|muted|unmuted|set|updated|generated|turned|adjusted|locked|restarted|shut\s+down|put\s+(?:your|the)\s+(?:pc|computer|laptop)\s+to\s+sleep))\b|"
+    r"(?:^|[.!?]\s+)(?:(?:sure|okay|ok|alright|got it|done)[,!\s]+)?(?:opening|playing|launching|closing|muting|unmuting|turning\s+(?:the\s+)?volume|adjusting\s+(?:the\s+)?volume|putting\s+(?:your|the)\s+(?:pc|computer|laptop)\s+to\s+sleep|locking\s+(?:your|the)\s+(?:pc|screen)|searching\s+(?:youtube|google)|creating\s+(?:the\s+)?(?:file|doc|document|spreadsheet)|deleting|moving|copying)\b|"
     r"\b(?:saved (?:it|this|the file|the document) (?:as|to|in)\b)|"
     r"\b(?:file (?:has been|is) saved\b)|"
-    r"\b(?:i(?:'ve| have) saved (?:it|this)\b)",
-    re.IGNORECASE
+    r"\b(?:khol\s+raha|chala\s+raha|band\s+kar\s+raha|play\s+kar\s+raha)\b",
+    re.IGNORECASE,
 )
 
 def _enforce_no_action_hallucinations(text: str) -> str:
-    """Hard post-validation constraint: conversational responses CANNOT assert file or system state changes.
-    
-    If actions list is empty, conversational text claiming files were saved or created is intercepted
-    and converted to a truthful, non-hallucinated response.
+    """Hard post-validation constraint: conversational responses CANNOT assert desktop/file/media actions.
+
+    If actions list is empty, conversational text claiming an action was performed or
+    started ("Opening...", "Playing...", "I've saved...") is intercepted and replaced
+    with a plain, honest refusal.
     """
-    if _ACTION_CLAIM_PATTERNS.search(text):
-        logger.warning("[tiered_classifier] Intercepted action-completion hallucination in conversational mode: %r", text[:100])
-        return "I cannot save files or perform system changes while in conversational mode without an action. Would you like me to create this file for you?"
+    if _ACTION_CLAIM_PATTERNS.search(text or ""):
+        logger.warning("[tiered_classifier] Intercepted action-completion hallucination in conversational mode: %r", (text or "")[:100])
+        return "I didn't run any action for that. Please rephrase if you want me to do it on your PC."
     return text
 
 
@@ -1254,7 +1263,31 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
     if t in ("previous", "previous track", "previous song", "last song", "go back a track"):
         return {"mode": "command", "action": "spotify_control", "parameter": "previous", "actions": [{"action": "spotify_control", "parameter": "previous"}], "response": "Going back to previous track.", "confirmation_required": False, "end_session": False}
 
+    # 2b. YouTube Play / Search (English & Hinglish — strictly anchored, space-separated param)
+    yt_en_play = re.match(r"^(?:play|watch)\s+(.+?)\s+on\s+youtube$", t)
+    if yt_en_play and yt_en_play.group(1).strip():
+        q = yt_en_play.group(1).strip()
+        return {"mode": "command", "action": "youtube_control", "parameter": f"play {q}", "actions": [{"action": "youtube_control", "parameter": f"play {q}"}], "response": f"Playing {q} on YouTube.", "confirmation_required": False, "end_session": False}
+    yt_en_search = re.match(r"^(?:search|find|look\s+up)\s+(.+?)\s+on\s+youtube$", t)
+    if yt_en_search and yt_en_search.group(1).strip():
+        q = yt_en_search.group(1).strip()
+        return {"mode": "command", "action": "youtube_control", "parameter": f"search {q}", "actions": [{"action": "youtube_control", "parameter": f"search {q}"}], "response": f"Searching YouTube for {q}.", "confirmation_required": False, "end_session": False}
+    yt_hi = re.match(r"^youtube\s+(?:pe|par|mein|me|per)\s+(.+?)\s+(?:chalao|chala\s*do|chalado|bajao|baja\s*do|lagao|laga\s*do|play\s+karo|play\s+kar\s*do|play)$", t)
+    if yt_hi and yt_hi.group(1).strip():
+        q = yt_hi.group(1).strip()
+        return {"mode": "command", "action": "youtube_control", "parameter": f"play {q}", "actions": [{"action": "youtube_control", "parameter": f"play {q}"}], "response": f"Playing {q} on YouTube.", "confirmation_required": False, "end_session": False}
+    yt_hi_search = re.match(r"^youtube\s+(?:pe|par|mein|me|per)\s+(.+?)\s+(?:search\s+karo|search\s+kar\s*do|dhundo|dhoondho)$", t)
+    if yt_hi_search and yt_hi_search.group(1).strip():
+        q = yt_hi_search.group(1).strip()
+        return {"mode": "command", "action": "youtube_control", "parameter": f"search {q}", "actions": [{"action": "youtube_control", "parameter": f"search {q}"}], "response": f"Searching YouTube for {q}.", "confirmation_required": False, "end_session": False}
+
     # 3. Window Management
+    if re.match(r"^(?:close|kill|quit|exit|shut\s+down)\s+(?:all|every)(?:\s+(?:my|the|open|running))?\s*(?:apps|applications|windows|programs|everything)$", t) or t in ("close everything", "close all", "sab apps band karo", "saare apps band karo", "sab band karo", "saare apps band kar do", "sab apps band kar do"):
+        return {
+            "mode": "conversation",
+            "response": "I can't close all apps at once for safety. Tell me which specific app you want to close.",
+            "end_session": False,
+        }
     if t in ("minimize", "minimize window", "minimize this window"):
         return {"mode": "command", "action": "minimize_window", "parameter": "", "actions": [{"action": "minimize_window", "parameter": ""}], "response": "Minimizing window.", "confirmation_required": False, "end_session": False}
     if t in ("maximize", "maximize window", "maximize this window"):
@@ -1423,16 +1456,21 @@ def _sanitize_delta_context(delta_context: str | None) -> str:
     return "\n".join(out_lines).strip()
 
 
-def _call_groq_router(utterance: str, delta_context: str | None = None, timeout: float = 4.0) -> dict[str, Any] | None:
+def _is_reasoning_model(model_name: str) -> bool:
+    m = (model_name or "").lower()
+    return any(tok in m for tok in ("gpt-oss", "qwen", "deepseek", "o1", "o3"))
+
+
+def _call_groq_router(utterance: str, delta_context: str | None = None, timeout: float = 12.0) -> dict[str, Any] | None:
     """Send ONE Groq call to synthesize the action envelope directly.
-    
+
     EXPLICIT CONTEXT BOUNDS:
-    - Receives ONLY raw utterance and sanitized format_delta_context() output.
-    - NEVER receives core_profile.md, conversation history, file/clipboard contents, or full context.
+    - Receives ONLY raw utterance, sanitized [PC STATE] delta, and sanitized [RECENT TURNS].
+    - NEVER receives core_profile.md, private memory/file/clipboard contents, or raw dumps.
     """
-    groq_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY_2") or "").strip()
     if not groq_key:
-        logger.warning("[tiered_classifier] GROQ_API_KEY unset — escalating to Claude")
+        logger.warning("[tiered_classifier] GROQ_API_KEY unset — cannot call Groq router")
         return {"escalate": True, "reason": "GROQ_API_KEY_unset"}
 
     model = os.environ.get("GROQ_ROUTER_MODEL", os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"))
@@ -1447,47 +1485,65 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
         {"role": "user", "content": user_content},
     ]
 
-    router_max_tokens = min(int(os.environ.get("GROQ_ROUTER_MAX_TOKENS", "300")), 350)
+    # Reasoning models (gpt-oss-120b, qwen3) spend completion tokens on hidden
+    # chain-of-thought BEFORE emitting JSON. A 300-token cap starves reasoning
+    # and causes Groq 400 json_validate_failed with empty failed_generation.
+    env_max = os.environ.get("GROQ_ROUTER_MAX_TOKENS")
+    if _is_reasoning_model(model):
+        default_max = 1024
+        router_max_tokens = max(default_max, min(int(env_max), 2048)) if env_max else default_max
+    else:
+        router_max_tokens = min(int(env_max or "512"), 1024)
+
     used_model = model
     t_call_start = time.perf_counter()
+
+    def _invoke(client_obj, target_model: str, max_tok: int, use_json_mode: bool = True, feature_tag: str = "tiered_classifier._call_groq_router"):
+        import egress
+        kwargs: dict[str, Any] = {
+            "model": target_model,
+            "messages": messages,
+            "temperature": 0.0,
+            "max_tokens": max_tok,
+            "timeout": timeout,
+        }
+        if use_json_mode:
+            kwargs["response_format"] = {"type": "json_object"}
+        return egress.groq_chat_create(
+            client_obj,
+            egress_label=egress.ROUTING,
+            feature=feature_tag,
+            **kwargs,
+        )
+
     try:
         from groq import Groq
-        import egress
         client = Groq(api_key=groq_key)
         try:
-            resp = egress.groq_chat_create(
-                client,
-                egress_label=egress.ROUTING,
-                feature="tiered_classifier._call_groq_router",
-                model=model,
-                messages=messages,
-                response_format={"type": "json_object"},
-                temperature=0.0,
-                max_tokens=min(router_max_tokens, 280) if "qwen" in str(model).lower() else router_max_tokens,
-                timeout=timeout,
-            )
+            resp = _invoke(client, model, router_max_tokens, use_json_mode=True)
         except Exception as e_primary:
             err_str = str(e_primary)
-            if "rate_limit" in err_str.lower() or "429" in err_str:
+            if "json_validate_failed" in err_str.lower():
+                # Retry once with higher token budget and unconstrained JSON parsing
+                # so reasoning never starves output and llm_json.parse extracts the JSON.
+                logger.warning("[tiered_classifier] json_validate_failed on %s — retrying with max_tokens=1536", model)
+                resp = _invoke(
+                    client, model, max(router_max_tokens, 1536),
+                    use_json_mode=False,
+                    feature_tag="tiered_classifier._call_groq_router.json_retry",
+                )
+            elif "rate_limit" in err_str.lower() or "429" in err_str:
                 _ROUTING_METRICS["phase_2_failovers_429"] += 1
-                fallback_model = os.environ.get("GROQ_ROUTER_FALLBACK_MODEL", "qwen/qwen3.8-27b")
-                fallback_key = (os.environ.get("SPEECH_API_KEY") or groq_key).strip()
+                fallback_model = os.environ.get("GROQ_ROUTER_FALLBACK_MODEL", "llama-3.3-70b-versatile")
+                fallback_key = (os.environ.get("GROQ_API_KEY_2") or os.environ.get("SPEECH_API_KEY") or groq_key).strip()
                 fallback_client = Groq(api_key=fallback_key)
                 used_model = fallback_model
                 logger.warning("[tiered_classifier] Model %s rate limited (429) — failing over to %s", model, fallback_model)
-
-                # Enforce strict < 1000 limit for Qwen on Groq (250 tokens is more than enough for router JSON)
-                qwen_max_tokens = min(router_max_tokens, 280)
-                resp = egress.groq_chat_create(
-                    fallback_client,
-                    egress_label=egress.ROUTING,
-                    feature="tiered_classifier._call_groq_router.fallback",
-                    model=fallback_model,
-                    messages=messages,
-                    response_format={"type": "json_object"},
-                    temperature=0.0,
-                    max_tokens=qwen_max_tokens,
-                    timeout=timeout,
+                fb_max = 1024 if _is_reasoning_model(fallback_model) else 512
+                resp = _invoke(
+                    fallback_client, fallback_model, fb_max,
+                    use_json_mode=True,
+                    feature_tag="tiered_classifier._call_groq_router.fallback",
                 )
             else:
                 raise e_primary
@@ -1497,7 +1553,7 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
         _LAST_ROUTER_TELEMETRY.clear()
         _LAST_ROUTER_TELEMETRY.update({
             "model": used_model,
-            "param_class": "120B" if "120b" in used_model.lower() else "27B",
+            "param_class": "120B" if "120b" in used_model.lower() else ("70B" if "70b" in used_model.lower() else "27B"),
             "endpoint": "https://api.groq.com/openai/v1/chat/completions",
             "delta_context_sent": delta_context,
             "user_content_sent": user_content,
@@ -1507,16 +1563,15 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
         })
     except Exception as e:
         err_str = str(e)
-        # Recover conversational reply if Groq threw json_validate_failed with plain text in failed_generation
+        # Recover ONLY non-action conversational reply if Groq threw json_validate_failed with plain text
         if "failed_generation" in err_str:
-            import re
             m = re.search(r"['\"]failed_generation['\"]:\s*['\"](.*?)['\"](?:\s*[,}])", err_str, re.DOTALL)
             if m:
                 recovered = m.group(1).encode("utf-8").decode("unicode_escape", errors="replace").strip()
-                if recovered and not recovered.startswith("{"):
+                if recovered and not recovered.startswith("{") and not _ACTION_CLAIM_PATTERNS.search(recovered):
                     logger.info("[tiered_classifier] Rescued conversational reply from Groq failed_generation: %s", recovered[:60])
                     return {"mode": "conversation", "response": recovered, "end_session": False}
-        logger.warning("[tiered_classifier] Groq router call error (%s) — failing closed to Claude", e)
+        logger.warning("[tiered_classifier] Groq router call error (%s)", e)
         return {"escalate": True, "reason": f"groq_call_failed: {e}"}
 
     import llm_json
@@ -1588,8 +1643,10 @@ def normalize_action_step(act: Any) -> dict[str, str] | None:
         return {"action": "fill", "parameter": param}
     if act_lower in ("file_search", "folder_search"):
         return {"action": "search_file", "parameter": param}
-    if act_lower in ("write_text", "type_text", "insert_text"):
+    if act_lower == "write_text":
         return {"action": "write_clipboard", "parameter": param}
+    if act_lower in ("type_text", "insert_text"):
+        return {"action": act_lower, "parameter": param}
     if act_lower in ("delete_folder", "delete_directory", "delete_file", "remove_file", "remove_folder", "delete_item"):
         return {"action": "delete_files", "parameter": param}
     if act_lower in ("organize_directory", "sort_folder", "organize_downloads"):
@@ -1805,14 +1862,19 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
             "end_session": False,
         }
 
-    # Primary high-parameter reasoning model (120B) or 27B fallback
+    # Primary high-parameter reasoning model (120B) or 70B fallback
     model = os.environ.get("GROQ_ESCALATION_MODEL", "openai/gpt-oss-120b")
-    fallback_model = "qwen/qwen3.8-27b"
+    fallback_model = os.environ.get("GROQ_ROUTER_FALLBACK_MODEL", "llama-3.3-70b-versatile")
 
     sys_prompt = (
         "You are Akira, an intelligent desktop voice assistant on Windows. "
-        "The user asked a question or conversational inquiry. "
-        "Answer naturally, concisely, and helpfully in 1 to 2 spoken sentences. "
+        "You are answering a CONVERSATIONAL question ONLY. "
+        "CRITICAL: You CANNOT run desktop actions, open apps, play videos/music, change volume, "
+        "close windows, edit files, or change PC settings here. NEVER say 'Opening...', 'Playing...', "
+        "'Closing...', 'Done', or claim you performed or started any PC/app/media action. "
+        "If the user asked for a PC action that could not be routed, say plainly that you couldn't run it. "
+        "Use [RECENT TURNS] if provided to understand follow-ups like 'more detailed' or 'not this'. "
+        "Answer naturally and concisely in 1 to 3 spoken sentences (or more if the user asked for more detail). "
         "Do not use markdown, code blocks, bullet points, or asterisks. "
         "Respond STRICTLY in JSON format with keys: "
         '{"mode": "conversation", "response": "<natural spoken voice reply>", "end_session": false}.'
@@ -1828,6 +1890,7 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
     ]
 
     used_model = model
+    esc_max_tokens = 1024 if _is_reasoning_model(model) else 500
     t_call_start = time.perf_counter()
     try:
         from groq import Groq
@@ -1842,13 +1905,25 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
                 messages=messages,
                 response_format={"type": "json_object"},
                 temperature=0.3,
-                max_tokens=min(300, 250 if "qwen" in str(model).lower() else 300),
-                timeout=10.0,
+                max_tokens=esc_max_tokens,
+                timeout=15.0,
             )
         except Exception as e_pri:
-            if "rate_limit" in str(e_pri).lower() or "429" in str(e_pri):
+            err_l = str(e_pri).lower()
+            if "json_validate_failed" in err_l:
+                resp = egress.groq_chat_create(
+                    client,
+                    egress_label=egress.ROUTING,
+                    feature="tiered_classifier.escalate_to_free_brain.json_retry",
+                    model=model,
+                    messages=messages,
+                    temperature=0.3,
+                    max_tokens=1536,
+                    timeout=15.0,
+                )
+            elif "rate_limit" in err_l or "429" in err_l:
                 used_model = fallback_model
-                fallback_key = (os.environ.get("SPEECH_API_KEY") or groq_key).strip()
+                fallback_key = (os.environ.get("GROQ_API_KEY_2") or os.environ.get("SPEECH_API_KEY") or groq_key).strip()
                 fallback_client = Groq(api_key=fallback_key)
                 logger.warning("[tiered_classifier] Free escalation model %s rate limited, trying %s with secondary key", model, fallback_model)
                 resp = egress.groq_chat_create(
@@ -1859,8 +1934,8 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
                     messages=messages,
                     response_format={"type": "json_object"},
                     temperature=0.3,
-                    max_tokens=250,
-                    timeout=10.0,
+                    max_tokens=1024 if _is_reasoning_model(fallback_model) else 500,
+                    timeout=15.0,
                 )
             else:
                 raise e_pri

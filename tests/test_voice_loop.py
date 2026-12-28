@@ -319,6 +319,79 @@ def test_unified_pipeline_routes_hinglish_and_sleep_without_claude(monkeypatch):
         mock_exec.assert_not_called()  # gated and declined with "n"
 
 
+def test_youtube_play_close_all_confirmations_no_hallucination_and_recent_turns(monkeypatch):
+    import akira
+    import routing_pipeline
+    import tiered_classifier as tc
+    import text_mode
+
+    monkeypatch.setenv("AKIRA_DISABLE_CLAUDE", "true")
+    monkeypatch.setenv("AKIRA_ROUTING_MODE", "tiered")
+    routing_pipeline.clear_recent_turns()
+
+    # 1. YouTube English & Hinglish play/search route to youtube_control with space-separated param
+    with patch("tiered_classifier._call_groq_router", side_effect=AssertionError("fast path should match")):
+        for phrase, expected_param in [
+            ("youtube pe bekhauf chalao", "play bekhauf"),
+            ("play lofi beats on youtube", "play lofi beats"),
+            ("search python tutorials on youtube", "search python tutorials"),
+        ]:
+            env = routing_pipeline.route_utterance(phrase, raw_text=phrase, session_id="s1")
+            assert env["mode"] == "command"
+            assert env["action"] == "youtube_control"
+            assert env["parameter"] == expected_param
+
+    # 2. "close all apps" refuses cleanly and never picks one app
+    for phrase in ("close all apps", "close everything", "sab apps band karo"):
+        env = routing_pipeline.route_utterance(phrase, raw_text=phrase, session_id="s1")
+        assert env["mode"] == "conversation"
+        assert "close all" in env["response"].lower()
+        assert not env.get("actions")
+
+    # 3. Confirmations name action and target
+    assert akira._confirmation_prompt([{"action": "close_application", "parameter": "brave"}]) == "Close Brave?"
+    assert akira._confirmation_prompt([{"action": "sleep_pc", "parameter": ""}]) == "Put your PC to sleep?"
+    assert akira._confirmation_prompt([{"action": "delete_files", "parameter": "notes.txt"}]) == "Delete notes.txt?"
+    guarded, _ = akira.guard_action_envelope({
+        "mode": "command",
+        "actions": [{"action": "close_application", "parameter": "brave"}],
+        "confirmation_message": "Are you sure?",
+    })
+    assert guarded["confirmation_message"] == "Close Brave?"
+
+    # 4. Routing failure says so plainly — NEVER escalates to chat brain to hallucinate
+    with patch("tiered_classifier._call_groq_router", return_value={"escalate": True, "reason": "groq_call_failed: 400"}), \
+         patch("tiered_classifier.escalate_to_free_brain", side_effect=AssertionError("must not call chat brain on routing failure")):
+        env = routing_pipeline.route_utterance("do some weird thing on my pc", session_id="s1")
+        assert env["mode"] == "conversation"
+        assert env.get("_routing_failed") is True
+        assert "nothing was run" in env["response"].lower()
+
+    # 5. Hallucination filter catches "Opening..." / "Playing..." in conversation mode
+    for bad in ("Opening Brave for you.", "Sure, playing Bekhauf on YouTube!", "I've closed Chrome."):
+        cleaned = tc._enforce_no_action_hallucinations(bad)
+        assert "didn't run any action" in cleaned.lower()
+
+    # 6. Recent turns shared across voice and text (and private turns redacted)
+    routing_pipeline.clear_recent_turns("shared_sess")
+    routing_pipeline.record_turn("shared_sess", "explain docker", "Docker packages apps in containers.")
+    routing_pipeline.record_turn("shared_sess", "remember my pin is 9999", "Saved.", private=True)
+    block = routing_pipeline.format_recent_turns("shared_sess")
+    assert "explain docker" in block
+    assert "Docker packages apps in containers." in block
+    assert "9999" not in block
+
+    captured_delta = []
+    def fake_groq(utter, delta_context=None, timeout=12.0):
+        captured_delta.append(delta_context or "")
+        return {"mode": "conversation", "response": "Here is more detail on Docker."}
+
+    with patch("tiered_classifier._call_groq_router", side_effect=fake_groq):
+        routing_pipeline.route_utterance("more detailed", session_id="shared_sess")
+    assert captured_delta and "[RECENT TURNS]" in captured_delta[0]
+    assert "explain docker" in captured_delta[0]
+
+
 def test_shared_dangerous_actions_union_between_voice_and_text():
     import akira
     import guard_rules

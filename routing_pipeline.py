@@ -3,24 +3,103 @@
     utterance
       1. local rules      (tiered_classifier fast path, 0 tokens, <1 ms)
       2. Groq router      (anything the rules don't cover)
-      3. Groq free brain  (conversation / escalations)
+      3. Groq free brain  (conversation / genuine ambiguous escalations ONLY)
       4. Claude           ONLY if explicitly enabled (AKIRA_DISABLE_CLAUDE=false);
                           otherwise an honest "Claude is off" reply.
 
-Why this module exists: text_mode used to call claude_handler.ask_akira()
-directly, whose Claude kill-switch answers instantly ("needs Claude, which is
-temporarily turned off") BEFORE any rule or Groq call. Voice (akira.py) went
-through the tiered classifier first, so the two entry points disagreed.
+Also holds a thread-safe, sanitized recent-turn ring buffer shared by BOTH voice
+and text so follow-ups like "more detailed" or "not this" refer to the last turn
+without ever leaking private replies, file contents, or clipboard dumps.
 
-This module only produces the envelope. Every safety gate (action_guard,
-guard_action_envelope, guard_rules, action_router.run_guarded, real user
-confirmation) still runs in the callers, unchanged.
+If routing fails (Groq API error, JSON failure, guard rejection), returns a plain
+honest error instead of letting a chat model hallucinate that an action ran.
 """
 
 from __future__ import annotations
 
+from collections import deque
 import os
+import threading
 from typing import Any, Callable
+
+_MAX_RECENT_TURNS = 6
+_turns_lock = threading.Lock()
+_recent_turns: dict[str, deque[dict[str, Any]]] = {}
+
+# Reasons that mean routing ITSELF failed — must NEVER fall through to a chat
+# model that could hallucinate "Opening..." or "Playing...".
+_ROUTING_FAILURE_PREFIXES = (
+    "groq_call_failed",
+    "groq_router_empty_reply",
+    "unparseable_or_truncated_json",
+    "GROQ_API_KEY_unset",
+    "guard_rules_rejected_",
+    "action_guard_sanitized_",
+    "no_actions_in_command_mode",
+)
+
+
+def _summarize_actions(actions: list[dict] | None) -> str:
+    if not actions:
+        return ""
+    parts: list[str] = []
+    for a in actions[:4]:
+        if isinstance(a, dict) and a.get("action"):
+            act = str(a["action"]).strip()
+            param = str(a.get("parameter") or "").strip()
+            parts.append(f"{act}({param[:60]})" if param else act)
+    return ", ".join(parts)
+
+
+def record_turn(
+    session_id: str | None,
+    user_text: str,
+    assistant_reply: str,
+    *,
+    actions: list[dict] | None = None,
+    private: bool = False,
+) -> None:
+    """Append a turn to the per-session recent-turn buffer (voice + text shared)."""
+    sid = session_id or "default_session"
+    u = "[redacted private turn]" if private else (user_text or "").strip()[:220]
+    a = "[redacted private reply]" if private else (assistant_reply or "").strip()[:360]
+    act_str = "" if private else _summarize_actions(actions)
+    if not u and not a:
+        return
+    with _turns_lock:
+        buf = _recent_turns.setdefault(sid, deque(maxlen=_MAX_RECENT_TURNS))
+        buf.append({"user": u, "assistant": a, "actions": act_str})
+
+
+def format_recent_turns(session_id: str | None) -> str:
+    """Format recent turns into a compact block for the router and chat brain."""
+    sid = session_id or "default_session"
+    with _turns_lock:
+        buf = list(_recent_turns.get(sid, ()))
+    if not buf:
+        return ""
+    lines = ["[RECENT TURNS]"]
+    for t in buf:
+        lines.append(f"User: {t['user']}")
+        if t.get("actions"):
+            lines.append(f"Actions: {t['actions']}")
+        if t.get("assistant"):
+            lines.append(f"Akira: {t['assistant']}")
+    return "\n".join(lines)
+
+
+def clear_recent_turns(session_id: str | None = None) -> None:
+    """Clear recent-turn history for one session or all sessions."""
+    with _turns_lock:
+        if session_id is None:
+            _recent_turns.clear()
+        else:
+            _recent_turns.pop(session_id, None)
+
+
+def _is_routing_failure(reason: str | None) -> bool:
+    r = (reason or "").strip()
+    return any(r.startswith(p) for p in _ROUTING_FAILURE_PREFIXES)
 
 
 def build_delta_context(
@@ -110,11 +189,17 @@ def route_utterance(
     utter = raw_text or text
     routing_mode = (os.environ.get("AKIRA_ROUTING_MODE") or "tiered").strip().lower()
 
+    recent_block = format_recent_turns(session_id)
+    if recent_block and delta_context:
+        combined_context: str | None = f"{recent_block}\n\n{delta_context}"
+    else:
+        combined_context = recent_block or delta_context
+
     if routing_mode == "tiered":
         try:
             import tiered_classifier
 
-            envelope = tiered_classifier.classify_and_synthesize(utter, delta_context=delta_context)
+            envelope = tiered_classifier.classify_and_synthesize(utter, delta_context=combined_context)
             if envelope and not envelope.get("escalate"):
                 print(f"[tiered_routing] Synthesized envelope: mode={envelope.get('mode')} "
                       f"action={envelope.get('action')}")
@@ -132,22 +217,33 @@ def route_utterance(
 
             trigger = (envelope.get("escalate_trigger", envelope.get("reason", "router_escalate"))
                        if envelope else "synthesis_none")
+
+            # CRITICAL: if the router FAILED (API error, bad JSON, guard rejection),
+            # say so plainly — NEVER hand it off to a chat brain that hallucinates execution.
+            if _is_routing_failure(trigger):
+                print(f"[tiered_routing] Routing failed ({trigger}) — returning honest failure (no hallucination)")
+                return {
+                    "mode": "conversation",
+                    "response": "I couldn't route that command right now, so nothing was run. Please try again or rephrase.",
+                    "end_session": False,
+                    "_routing_failed": True,
+                    "_routing_failure_reason": trigger,
+                }
+
             print(f"[tiered_routing] Escalated to Free API Brain (trigger={trigger})")
             free_envelope = tiered_classifier.escalate_to_free_brain(
-                utter, delta_context=delta_context, reason=trigger)
+                utter, delta_context=combined_context, reason=trigger)
             if free_envelope and isinstance(free_envelope, dict):
                 free_envelope.setdefault("origin_brain", "free")
                 return free_envelope
         except Exception as _tier_err:  # noqa: BLE001
-            print(f"[tiered_routing] Tiered routing exception: {_tier_err!r} — attempting Free API escalation")
-            try:
-                import tiered_classifier
-                free_envelope = tiered_classifier.escalate_to_free_brain(
-                    utter, delta_context=delta_context, reason=str(_tier_err))
-                if free_envelope and isinstance(free_envelope, dict):
-                    free_envelope.setdefault("origin_brain", "free")
-                    return free_envelope
-            except Exception as _free_err:  # noqa: BLE001
-                print(f"[tiered_routing] Free brain escalation error: {_free_err!r}")
+            print(f"[tiered_routing] Tiered routing exception: {_tier_err!r}")
+            return {
+                "mode": "conversation",
+                "response": "I hit a routing error, so nothing was run. Please try again.",
+                "end_session": False,
+                "_routing_failed": True,
+                "_routing_failure_reason": str(_tier_err),
+            }
 
     return claude_fallback(text, session_id)
