@@ -58,6 +58,8 @@ test.py
 .v0/
 scratch/
 *.mp3
+*.wav
+AKIRA_CONTEXT.md
 
 # Diagnostic/debug artifacts — not meant for version control
 akira_system_prompts_dump.md
