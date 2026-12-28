@@ -5208,6 +5208,48 @@ def set_wallpaper(parameter: str | None = None) -> dict:
 
 import base64 as _b64
 
+_prev_clipboard: str | None = None
+
+
+def _clipboard_only_alias(parameter: str | None = None) -> dict:
+    """Clipboard-only handler for type_text / insert_text aliases (no keystrokes).
+
+    Refuses the 'generate|' prefix, saves the previous clipboard text so undo
+    can restore it, leaves write_clipboard's other behaviour unchanged, and
+    replies 'Copied, press Ctrl+V'.
+    """
+    global _prev_clipboard
+    if not parameter:
+        return {"success": False, "message": "Tell me what to copy to the clipboard."}
+    if parameter.strip().lower().startswith("generate|"):
+        return {
+            "success": False,
+            "message": "The 'generate|' prefix is not allowed for type_text or insert_text.",
+        }
+    try:
+        prev = _ps_read_clipboard()
+        if prev is not None:
+            _prev_clipboard = prev
+    except Exception:
+        pass
+    res = write_clipboard(parameter)
+    if res.get("success"):
+        return {**res, "message": "Copied, press Ctrl+V"}
+    return res
+
+
+def undo_clipboard() -> dict:
+    """Restore the clipboard text saved before the last type_text / insert_text call."""
+    global _prev_clipboard
+    if _prev_clipboard is None:
+        return {"success": False, "message": "Nothing saved to undo on the clipboard."}
+    prev = _prev_clipboard
+    res = write_clipboard(prev)
+    if res.get("success"):
+        _prev_clipboard = None
+        return {**res, "message": "Restored previous clipboard."}
+    return res
+
 
 def _ps_read_clipboard() -> str | None:
     """Get-Clipboard via PowerShell, base64-encoded on the PS side so the
@@ -7055,9 +7097,9 @@ _ACTION_MAP = {
     # Groq sometimes invents plausible action names that don't exist. These
     # aliases route them to the closest real handler so they execute cleanly
     # instead of failing with "Unknown action".
-    "write_text":    write_clipboard,   # "write text in notepad" → clipboard
-    "type_text":     write_clipboard,   # "type this text" → clipboard
-    "insert_text":   write_clipboard,   # "insert text" → clipboard
+    "write_text":    write_clipboard,         # "write text in notepad" → clipboard
+    "type_text":     _clipboard_only_alias,   # clipboard-only, no keystrokes, no generate|
+    "insert_text":   _clipboard_only_alias,   # clipboard-only, no keystrokes, no generate|
     "click_element": _handle_click,     # "click element" → _handle_click
     "file_search":   search_file,       # "find a file named X" → search_file
     "folder_search": search_file,       # "find a folder named X" → search_file

@@ -174,3 +174,31 @@ def test_sleep_pc_requires_confirmation_even_on_direct_call():
         assert out["success"] is True
         mock_popen.assert_called_once()
 
+
+def test_type_text_insert_text_clipboard_only_no_generate_and_undo():
+    executor._prev_clipboard = None
+    assert executor._ACTION_MAP["type_text"] is executor._clipboard_only_alias
+    assert executor._ACTION_MAP["insert_text"] is executor._clipboard_only_alias
+
+    # Refuses generate| prefix (case-insensitive)
+    with patch.object(executor, "write_clipboard", side_effect=AssertionError("must not call write_clipboard")):
+        r1 = executor._ACTION_MAP["type_text"]("generate|write an essay")
+        r2 = executor._ACTION_MAP["insert_text"]("GENERATE|poem")
+        assert r1["success"] is False
+        assert r2["success"] is False
+
+    # Saves previous clipboard, copies text, replies "Copied, press Ctrl+V", and undo restores it
+    with patch.object(executor, "_ps_read_clipboard", return_value="old clip"), \
+         patch.object(executor, "write_clipboard", return_value={"success": True, "message": "ok"}) as mock_wc:
+        res = executor._ACTION_MAP["type_text"]("hello world")
+        assert res["success"] is True
+        assert res["message"] == "Copied, press Ctrl+V"
+        assert executor._prev_clipboard == "old clip"
+        mock_wc.assert_called_once_with("hello world")
+
+        undo_res = executor.undo_clipboard()
+        assert undo_res["success"] is True
+        assert mock_wc.call_args.args == ("old clip",)
+        assert executor._prev_clipboard is None
+
+
