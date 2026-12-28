@@ -167,12 +167,15 @@ def generate(brief: str, format_instructions: str = "",
                 )
                 long_client = anthropic_client.with_options(timeout=120.0, max_retries=1) if hasattr(anthropic_client, "with_options") else anthropic_client
                 import egress
+                claude_model = os.environ.get("CLAUDE_MODEL") or getattr(claude_handler, "CLAUDE_MODEL", "")
+                if not claude_model:
+                    raise RuntimeError("CLAUDE_MODEL is not configured")
                 resp = egress.anthropic_messages_create(
                     long_client,
                     egress_label=egress.PRIVATE_CONTENT,
                     feature="gemini_content",
                     item_name="document draft prompt",
-                    model="claude-sonnet-5",
+                    model=claude_model,
                     max_tokens=2048,
                     system=sonnet_sys,
                     messages=[{"role": "user", "content": init_prompt}],
@@ -304,12 +307,15 @@ def generate(brief: str, format_instructions: str = "",
             print("[content_generator] All free Groq models exhausted — falling back to Claude as ultimate last option")
             sonnet_sys = CONTENT_SYSTEM_PROMPT + "\nDo not include conversational preambles, meta-commentary, or markdown code fences."
             import egress
+            claude_model = os.environ.get("CLAUDE_MODEL") or getattr(claude_handler, "CLAUDE_MODEL", "")
+            if not claude_model:
+                raise RuntimeError("CLAUDE_MODEL is not configured")
             resp = egress.anthropic_messages_create(
                 claude_handler.client,
                 egress_label=egress.PRIVATE_CONTENT,
                 feature="gemini_content",
                 item_name="document draft prompt",
-                model=os.environ.get("CLAUDE_MODEL", "claude-sonnet-5"),
+                model=claude_model,
                 max_tokens=2048,
                 system=sonnet_sys,
                 messages=[{"role": "user", "content": prompt}],

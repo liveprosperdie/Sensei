@@ -189,6 +189,7 @@ ROLLBACK: dict[str, Rollback] = {
     # next paste), so the guard must clear it BEFORE the content lands, not after.
     "write_clipboard": Rollback.UNSAFE,
     "remember": Rollback.UNSAFE,        # appends to a local note file; no prior value captured
+    "forget": Rollback.UNSAFE,          # deletes local memory notes; irreversible
     "generate_to_clipboard": Rollback.UNSAFE,
 
     # ── NOT ROLLBACK-SAFE ────────────────────────────────────────────────

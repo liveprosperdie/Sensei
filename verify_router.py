@@ -179,8 +179,9 @@ def check_concurrency(failures: list[str]) -> None:
 
     try:
         action_router.guard.review = slow_review
-        # Force the parallel branch: pretend the step is Tier A. rollback() is
-        # left real, so screenshot must genuinely be SAFE for this to run.
+        # Force the Tier A branch: rollback() is left real so screenshot is SAFE.
+        # Safety invariant: run_guarded MUST hard-wait for guard review BEFORE
+        # calling execute() — never race execution ahead of the guard verdict.
         action_router.tier = lambda step: action_router.Tier.A
 
         step = {"action": "screenshot", "parameter": None}
@@ -192,18 +193,16 @@ def check_concurrency(failures: list[str]) -> None:
         outcome = action_router.run_guarded(step, slow_execute)
         elapsed = time.monotonic() - started
 
-        if not outcome.raced:
-            failures.append("outcome.raced was False on the parallel path")
+        if outcome.raced:
+            failures.append("outcome.raced was True — execution must hard-wait on guard")
         if outcome.result != "done":
             failures.append(f"execute result lost: {outcome.result!r}")
-        # Serial would be ~2*delay. Allow generous slack for a loaded CI box
-        # while still failing a genuinely sequential implementation.
-        if elapsed > delay * 1.6:
+        if elapsed < delay * 1.8:
             failures.append(
-                f"parallel path took {elapsed:.2f}s for two {delay}s halves — "
-                "that is a sum, not a max: the guard is not overlapping execute")
+                f"hard-wait path took only {elapsed:.2f}s for two {delay}s halves — "
+                "execute appears to have raced ahead of guard")
         else:
-            print(f"[concurrency] max() confirmed: {elapsed:.2f}s "
+            print(f"[hard-wait] guard finished before execute: {elapsed:.2f}s "
                   f"for 2x{delay}s halves")
     finally:
         action_router.guard.review = real_review

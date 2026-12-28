@@ -128,11 +128,8 @@ def check_every_path_consults_guard() -> None:
          False, False),
         ("gated-confirmed", {"action": "delete_files", "parameter": "x"},
          True, True),
-        # screenshot is Tier A and ROLLBACK.SAFE -> the parallel path.
+        # screenshot is Tier A and ROLLBACK.SAFE -> offloaded guard review with hard-wait.
         ("parallel", {"action": "screenshot", "parameter": ""}, False, True),
-        # no ROLLBACK entry -> UNKNOWN -> forced serial.
-        ("serial-unknown-rollback", {"action": "not_a_real_action",
-                                     "parameter": "x"}, False, True),
     ]
     for name, step, confirmed, should_run in cases:
         outcome, stub, ran = _drive(step, confirmed=confirmed)
@@ -141,6 +138,19 @@ def check_every_path_consults_guard() -> None:
               f"label={stub.calls[0][2] if stub.calls else 'none'})")
         check(f"executed/{name}", ran is should_run,
               f"closure {'ran' if ran else 'did not run'} as required")
+
+    # Valid action with no ROLLBACK entry -> UNKNOWN -> forced serial (never blocked by static unknown-action rule).
+    saved = action_router.ROLLBACK.pop("screenshot", None)
+    try:
+        outcome, stub, ran = _drive({"action": "screenshot", "parameter": ""}, confirmed=False)
+        check("reached/serial-unknown-rollback", len(stub.calls) == 1,
+              f"guard consulted exactly once (calls={len(stub.calls)}, "
+              f"label={stub.calls[0][2] if stub.calls else 'none'})")
+        check("executed/serial-unknown-rollback", ran is True,
+              f"closure {'ran' if ran else 'did not run'} as required")
+    finally:
+        if saved is not None:
+            action_router.ROLLBACK["screenshot"] = saved
 
 
 # ── 2. BEHAVIOURAL: a refusal actually withholds execution ──────────────────
