@@ -3719,6 +3719,87 @@ _WINDOWS_RESERVED_NAMES = {
 }
 
 
+_EXECUTABLE_EXTS = frozenset({
+    ".exe", ".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse",
+    ".wsf", ".wsh", ".msi", ".msp", ".scr", ".lnk", ".hta", ".com",
+    ".pif", ".reg", ".jar", ".cpl",
+})
+
+
+def _is_unc_or_device_path(raw: str) -> bool:
+    s = (raw or "").strip().strip('"').strip("'")
+    if s.startswith(("\\\\", "//")):
+        return True
+    return False
+
+
+def _has_ntfs_ads(raw: str) -> bool:
+    """True if raw contains an NTFS Alternate Data Stream colon outside drive prefix."""
+    s = (raw or "").strip().strip('"').strip("'")
+    if not s:
+        return False
+    # Strip leading drive letter prefix like C:
+    rest = s[2:] if re.match(r"^[a-zA-Z]:", s) else s
+    return ":" in rest
+
+
+def _is_startup_folder(path_str: str) -> bool:
+    norm = os.path.normcase(os.path.normpath(path_str))
+    return (
+        "\\start menu\\programs\\startup" in norm
+        or "/start menu/programs/startup" in norm
+    )
+
+
+def _check_protected_path(
+    path_str: str | None,
+    *,
+    block_system: bool = True,
+    block_startup: bool = True,
+    block_codebase: bool = True,
+    action_label: str = "access",
+) -> str | None:
+    """Return a refusal reason if path_str violates protection rules, else None.
+
+    Uses os.path.realpath so symlinks and junctions pointing into protected
+    locations are caught as well as literal paths.
+    """
+    if not path_str or not path_str.strip():
+        return None
+    raw = path_str.strip().strip('"').strip("'")
+    if _is_unc_or_device_path(raw):
+        return f"Blocked UNC/device path '{raw}'."
+    if _has_ntfs_ads(raw):
+        return f"Blocked NTFS alternate data stream path '{raw}'."
+    bad = _is_unsafe_path_input(raw)
+    if bad:
+        return bad
+
+    expanded = _normalize_path(raw)
+    if _is_unc_or_device_path(expanded) or _has_ntfs_ads(expanded):
+        return f"Blocked unsafe path '{expanded}'."
+
+    candidates = [os.path.normpath(expanded)]
+    try:
+        real = os.path.realpath(expanded)
+        if real not in candidates:
+            candidates.append(real)
+    except Exception:
+        pass
+
+    import security_guard
+    for cand in candidates:
+        if block_system:
+            for pattern in security_guard.SYSTEM_DIR_PATTERNS:
+                if pattern.search(cand):
+                    return f"Refusing to {action_label} protected system path or drive root '{cand}'."
+        if block_startup and _is_startup_folder(cand):
+            return f"Refusing to {action_label} Windows Startup folder path '{cand}'."
+        if block_codebase and security_guard.is_codebase_path(cand):
+            return f"Refusing to {action_label} Akira's source code path '{cand}'."
+    return None
+
+
 def _is_unsafe_path_input(raw: str) -> str | None:
     """Return an error reason if raw contains null bytes, control chars, or Windows device names."""
     if not raw:
@@ -4523,9 +4604,16 @@ def list_folder(parameter: str | None = None) -> dict:
 
 
 def open_file(parameter: str | None = None) -> dict:
-    """open_file|path — opens with the OS default application. If the path is
-    actually a folder, delegates to open_folder instead of failing. Ungated."""
+    """open_file|path — opens safe documents with the OS default application.
+    Blocks UNC, ADS, and unknown URI schemes. Scripts and executables require
+    confirmation with the full path shown."""
     print(f"[open_file] called with parameter={parameter!r}")
+    raw = (parameter or "").strip()
+    if raw and re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
+        return {"success": False, "message": f"Blocked URI scheme in open_file: '{raw}'."}
+    prot_err = _check_protected_path(raw, block_system=False, block_startup=False, block_codebase=False, action_label="open")
+    if prot_err:
+        return {"success": False, "message": prot_err}
     fpath, err = _resolve_path(parameter)
     if err:
         return {"success": False, "message": err}
@@ -4537,18 +4625,29 @@ def open_file(parameter: str | None = None) -> dict:
         if not ferr and os.path.isdir(folder):
             return open_folder(parameter)
         return {"success": False, "message": f"That file doesn't exist: {fpath}"}
-    if os.environ.get("AKIRA_HEADLESS_TEST") == "1":
-        _remember(fpath)
-        return {"success": True, "file": fpath, "message": f"Opened {os.path.basename(fpath)}."}
-    try:
-        if hasattr(os, "startfile"):        # Windows
-            os.startfile(fpath)
-        else:                               # dev sandbox fallback
-            subprocess.Popen(["xdg-open", fpath])
-    except Exception as e:
-        return {"success": False, "message": f"Couldn't open it: {e}"}
-    _remember(fpath)
-    return {"success": True, "file": fpath, "message": f"Opened {os.path.basename(fpath)}."}
+    real_path = os.path.realpath(fpath)
+    ext = os.path.splitext(real_path)[1].lower()
+
+    def _do_open():
+        if os.environ.get("AKIRA_HEADLESS_TEST") == "1":
+            _remember(real_path)
+            return {"success": True, "file": real_path, "message": f"Opened {os.path.basename(real_path)}."}
+        try:
+            if hasattr(os, "startfile"):        # Windows
+                os.startfile(real_path)
+            else:                               # dev sandbox fallback
+                subprocess.Popen(["xdg-open", real_path])
+        except Exception as e:
+            return {"success": False, "message": f"Couldn't open it: {e}"}
+        _remember(real_path)
+        return {"success": True, "file": real_path, "message": f"Opened {os.path.basename(real_path)}."}
+
+    if ext in _EXECUTABLE_EXTS:
+        return _gated(
+            f"That's an executable or script ({ext}): {real_path}. Should I open it?",
+            _do_open,
+        )
+    return _do_open()
 
 
 def open_study_room(parameter: str | None = None) -> dict:
@@ -5922,20 +6021,24 @@ def _open_single_app(name: str) -> str:
         except Exception as e:
             return f"Couldn't open {name}: {e}"
 
-    # Try Windows App Paths or direct shell association
-    try:
-        os.startfile(param)
-        _activate_launched_window(name)
-        return f"Opening {name}."
-    except Exception:
-        pass
+    # Block UNC paths and unknown URI schemes (never fall through to raw os.startfile).
+    raw_name = (name or "").strip().strip('"').strip("'")
+    if _is_unc_or_device_path(raw_name):
+        return f"Blocked UNC/device path '{raw_name}'."
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", raw_name) and not re.match(r"^[a-zA-Z]:[\\/]", raw_name):
+        scheme = raw_name.split(":", 1)[0].lower()
+        if scheme in ("http", "https"):
+            _navigate(raw_name)
+            return f"Opening {raw_name}."
+        return f"Blocked unknown URI scheme '{scheme}:'."
 
-    try:
-        os.startfile(name)
-        _activate_launched_window(name)
-        return f"Opening {name}."
-    except Exception:
-        pass
+    # If the user passed an explicit file path to a script/executable, require
+    # confirmation showing the full resolved path instead of launching silently.
+    if os.path.isabs(raw_name) or any(sep in raw_name for sep in ("\\", "/")):
+        res = open_file(raw_name)
+        if isinstance(res, dict) and res.get("needs_confirmation"):
+            return res
+        return res.get("message", f"Couldn't find {name}.") if isinstance(res, dict) else str(res)
 
     return f"Couldn't find {name}."
 
@@ -5971,11 +6074,21 @@ def open_application(parameter: str, is_indirect: bool = False) -> str:
     return f"Opening {', '.join(apps)}."
 
 
-def _close_single_app(name: str) -> str:
-    param = name.lower().strip()
+def _close_single_app(name: str):
+    param = (name or "").lower().strip()
+    if not param or any(ch in param for ch in ("\\", "/", "*", "?", "\x00")):
+        return f"Invalid application name '{name}'."
     import security_guard
     if security_guard.is_system_critical_process(param):
         return f"Closing system-critical process '{name}' is blocked by security policy."
+    exe_name = (
+        UWP_MAP[param] + ".exe"
+        if param in UWP_MAP
+        else (os.path.basename(MANUAL_MAP[param]) if param in MANUAL_MAP else param + ".exe")
+    )
+    if security_guard.is_system_critical_process(exe_name):
+        return f"Closing system-critical process '{exe_name}' is blocked by security policy."
+    # Always try graceful window close first.
     try:
         title = WINDOW_TITLE_MAP.get(param, param.title())
         wins = gw.getWindowsWithTitle(title)
@@ -5984,26 +6097,25 @@ def _close_single_app(name: str) -> str:
             return f"Closed {name}."
     except Exception:
         pass
-    if param in UWP_MAP:
-        result = subprocess.run(["taskkill", "/F", "/IM", UWP_MAP[param] + ".exe"], capture_output=True)
-        return f"Closed {name}." if result.returncode == 0 else f"Couldn't close {name}."
-    exe_name = os.path.basename(MANUAL_MAP[param]) if param in MANUAL_MAP else param + ".exe"
-    result = subprocess.run(["taskkill", "/F", "/IM", exe_name], capture_output=True)
-    return f"Closed {name}." if result.returncode == 0 else f"Couldn't find {name} running."
+
+    # Never force-kill silently: require explicit confirmation before taskkill /F.
+    def _force_kill():
+        if security_guard.is_system_critical_process(exe_name):
+            return {"success": False, "message": f"Closing system-critical process '{exe_name}' is blocked by security policy."}
+        result = subprocess.run(["taskkill", "/F", "/IM", exe_name], capture_output=True)
+        ok = result.returncode == 0
+        return {"success": ok, "message": f"Force-closed {name}." if ok else f"Couldn't find {name} running."}
+
+    return _gated(
+        f"Couldn't close {name} gracefully. Should I force-close '{exe_name}' (unsaved work may be lost)?",
+        _force_kill,
+    )
 
 
-def close_application(parameter: str) -> str:
-    if parameter.strip().lower() == "all":
-        safe = {"explorer.exe", "python.exe", "pythonw.exe", "svchost.exe",
-                "system", "registry", "smss.exe", "akira.py"}
-        for proc in psutil.process_iter(["name"]):
-            try:
-                if proc.info["name"].lower() not in safe:
-                    proc.kill()
-            except Exception:
-                pass
-        return "Closed everything."
-    apps = [p.strip() for p in parameter.split(",") if p.strip()]
+def close_application(parameter: str):
+    if (parameter or "").strip().lower() == "all":
+        return "Closing all applications at once is blocked for safety. Name the specific app you want to close."
+    apps = [p.strip() for p in (parameter or "").split(",") if p.strip()]
     if not apps:
         fg = get_foreground_app()
         if not fg:
@@ -6011,7 +6123,11 @@ def close_application(parameter: str) -> str:
         target = fg[:-4] if fg.lower().endswith(".exe") else fg
         apps = [target]
     results = [_close_single_app(app) for app in apps]
-    return " ".join(results)
+    if len(results) == 1:
+        return results[0]
+    if any(isinstance(r, dict) and r.get("needs_confirmation") for r in results):
+        return next(r for r in results if isinstance(r, dict) and r.get("needs_confirmation"))
+    return " ".join(str(r) for r in results)
 
 
 def adjust_volume(parameter: str) -> str:
