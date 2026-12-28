@@ -378,12 +378,11 @@ def parallel_ok(step: dict) -> bool:
     serial rather than silently racing — the failure direction that costs
     latency instead of correctness.
 
-    tiers.guard_mode().parallel is consulted rather than assumed. Every tier
-    currently sets it True, so this changes no behaviour today; it exists
-    because the flag was already declared as policy and a policy switch nothing
-    reads is worse than no switch — it reports a guarantee it cannot deliver.
-    Setting it False now genuinely forces every step onto the serial path, which
-    is the kill-switch you want when a guard starts flagging after the fact.
+    load_mode.guard_parallel_enabled() is consulted rather than assumed (default
+    False: serial). It exists because a policy switch nothing reads is worse
+    than no switch — it reports a guarantee it cannot deliver. Leaving it False
+    forces every step onto the serial path, so the guard finishes before any
+    action executes.
     """
     if not _parallel_permitted():
         return False

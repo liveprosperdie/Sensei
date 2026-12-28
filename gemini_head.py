@@ -237,13 +237,13 @@ def _refuse(spoken: str) -> HeadReply:
                   quota=akira_quota.snapshot())
 
 
-# ── Readiness (consumed by tiers.head) ───────────────────────────────────────
+# ── Readiness (config-only check) ────────────────────────────────────────────
 
 def readiness() -> tuple[bool, str]:
     """(ok, reason). Reason is human-facing and only meaningful when not ok.
 
-    Checks CONFIGURATION only, never the network: tiers.head() is called from a
-    startup banner and a status command, and a layer-resolution function that
+    Checks CONFIGURATION only, never the network: readiness() is called from a
+    startup banner and a status command, and a config-resolution function that
     makes an HTTP request would turn config display into a network dependency.
     """
     if not (os.environ.get(KEY_ENV) or "").strip():

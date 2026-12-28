@@ -29,7 +29,7 @@ CHECKS
   2. FAIL-CLOSED  every probe failure resolves to insufficient, never optimistic
   3. CPU-ONLY     infeasible by default; overridable, and the override is scoped
   4. STUB         runtime_verified() is structurally incapable of passing
-  5. SHAPE        output is consumable by tiers.py without a parallel type
+  5. SHAPE        output has a consistent, serialisable contract
   6. LIVE         real probe on this machine, real values reported
 
 Exit code is 0 only if every check passed.
@@ -245,7 +245,7 @@ def check_stub_honest() -> None:
 # ── 5. consumable shape + the Pro fallthrough question ───────────────────────
 
 def check_shape() -> None:
-    """Output is structured for tiers.py, and Pro fallthrough is not a block."""
+    """Output has the required consumer keys and carries refusal reasons."""
     status = hg.local_serving_status(machine())
     for key in ("hardware_capability", "hardware_sufficient",
                 "runtime_verified", "can_serve_local", "detected",
@@ -256,8 +256,7 @@ def check_shape() -> None:
           isinstance(json.dumps(hg.summary(machine())), str),
           "summary() must serialise for a startup banner and logs")
 
-    # Falsy-carrying-a-reason, matching tiers.Unavailable's convention rather
-    # than inventing a second one.
+    # Falsy-carrying-a-reason convention.
     r = hg.capability(machine(ram=4.0))
     check("shape/falsy-but-carries-reason",
           not r and len(r.reasons) > 0,

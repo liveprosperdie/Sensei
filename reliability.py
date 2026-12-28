@@ -35,13 +35,11 @@ Per action TYPE, not global: "delete_files has proven itself" says nothing about
 shutdown_pc. A single global counter would let a hundred safe screenshots unlock
 a file deletion that has never once run correctly, which inverts the point.
 
-WHY THIS IS NOT COUPLED TO TIERS
---------------------------------
-Nothing here knows what a tier is. tiers.py asks `cleared(action)`; this answers
-from recorded history alone. That is what stops the Pro unlock from being a
-hardcoded tier-name bypass — Pro does not skip the bar, it only becomes eligible
-to consult it, and the bar itself is tier-blind. Keeping the two modules
-separate is what makes that structurally true rather than merely intended.
+WHY THIS IS NOT COUPLED TO POLICY
+---------------------------------
+Nothing here knows about plans or load modes. Callers ask `cleared(action)`;
+this answers from recorded history alone. That keeps the reliability bar blind
+to caller policy and makes it structurally consistent rather than merely intended.
 """
 
 from __future__ import annotations

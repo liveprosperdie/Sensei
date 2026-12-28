@@ -858,13 +858,12 @@ def _guard_gated(actions: list[dict]) -> tuple[list[dict], list[str]]:
     A FLAG is deliberately NOT filtered: flag means "a human should decide", and
     the confirmation prompt this sits in front of IS that human deciding.
 
-    THE TIER GATE RUNS FIRST, BEFORE THE GUARD
-    ------------------------------------------
-    tiers.gated_available() answers "may this action be OFFERED at all on the
-    current config" — Gated is off entirely on Free, and on Pro each action type
-    must have cleared the reliability bar. That is a config question with a
-    local answer, so it is settled before spending a guard API call on a step
-    that cannot be offered regardless of the verdict.
+    THE RELIABILITY GATE RUNS FIRST, BEFORE THE GUARD
+    -------------------------------------------------
+    load_mode.reliability_gate_enabled() and reliability.cleared(action) answer
+    whether this action type has cleared the reliability bar. That is a local
+    config/history question, so it is settled before spending a guard API call
+    on a step that cannot be offered regardless of the verdict.
 
     Ordering matters for a second reason: the guard's job is judging THIS
     step's shape, while the tier's job is judging whether the capability is

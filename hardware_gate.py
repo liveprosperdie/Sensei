@@ -69,12 +69,11 @@ error recorded, never an optimistic assumption. A gate that guesses "probably
 capable" when it could not measure is worse than no gate: it produces a failure
 at model-load time, far from the missing probe that caused it.
 
-RELATIONSHIP TO tiers.py
-========================
-This module knows nothing about tiers, exactly as reliability.py knows nothing
-about tiers. It reports hardware facts; tiers.py decides what they mean for a
-plan. That separation is what keeps the Pro fallthrough decision (below) from
-being reimplemented here in a second, divergent form.
+SEPARATION OF CONCERNS
+======================
+This module knows nothing about plans or load modes, exactly as reliability.py
+does not. It reports hardware facts; callers decide what they mean. That
+separation keeps hardware probing from being coupled to routing policy.
 """
 
 from __future__ import annotations
@@ -216,8 +215,7 @@ class CapabilityReport:
     def __bool__(self) -> bool:
         """Truthy when the machine can run SOMETHING locally.
 
-        Matches the Unavailable/spec convention in tiers.py, where falsy means
-        'cannot serve' and the object still carries the reason why.
+        Falsy means 'cannot serve' and the object still carries the reason why.
         """
         return self.capability is not Capability.INSUFFICIENT
 
@@ -704,7 +702,7 @@ def hosted_fallback_reason(hw: Hardware | None = None) -> str:
 
 
 def summary(hw: Hardware | None = None) -> dict:
-    """Startup-banner view, matching tiers.summary()'s role."""
+    """Startup-banner view of local hardware and serving status."""
     status = local_serving_status(hw)
     return {
         "capability": status["hardware_capability"],
