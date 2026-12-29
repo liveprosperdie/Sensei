@@ -1983,6 +1983,55 @@ def _translate_local_8b_output(parsed: dict[str, Any]) -> tuple[dict[str, Any] |
     return None, "local_8b_non_command"
 
 
+def _fit_local_8b_context(system_prompt: str, utterance: str, delta_context: str | None, *, ctx_limit: int = 2048, max_out: int = 220) -> str:
+    """Trim oldest [RECENT TURNS] entries so prompt + output fits within -c 2048.
+
+    Uses a conservative ~3.5 chars/token estimate. NEVER drops the current utterance.
+    """
+    utt = (utterance or "").strip()
+    safe_delta = _sanitize_delta_context(delta_context)
+    if not safe_delta:
+        return utt
+
+    max_prompt_chars = max(400, int((ctx_limit - max_out - 64) * 3.5))
+    fixed_chars = len(system_prompt) + len(f"\n\nUser utterance: {utt}")
+    avail = max_prompt_chars - fixed_chars
+    if avail <= 0:
+        return utt
+    if len(safe_delta) <= avail:
+        return f"{safe_delta}\n\nUser utterance: {utt}"
+
+    # Split [RECENT TURNS] into individual turn blocks (starting with "User: ")
+    # and drop the oldest turns first until everything fits.
+    if "[RECENT TURNS]" not in safe_delta:
+        trimmed = safe_delta[-avail:]
+        return f"{trimmed}\n\nUser utterance: {utt}"
+
+    parts = safe_delta.split("\n\n")
+    other_blocks = [p for p in parts if not p.strip().startswith("[RECENT TURNS]")]
+    recent_blocks = [p for p in parts if p.strip().startswith("[RECENT TURNS]")]
+    other_text = "\n\n".join(other_blocks).strip()
+
+    raw_recent = recent_blocks[0].splitlines()[1:] if recent_blocks else []
+    turns: list[list[str]] = []
+    for line in raw_recent:
+        if line.startswith("User: ") or not turns:
+            turns.append([line])
+        else:
+            turns[-1].append(line)
+
+    while turns:
+        recent_str = "[RECENT TURNS]\n" + "\n".join("\n".join(t) for t in turns)
+        candidate = f"{recent_str}\n\n{other_text}".strip() if other_text else recent_str
+        if len(candidate) <= avail:
+            return f"{candidate}\n\nUser utterance: {utt}"
+        turns.pop(0)  # drop oldest turn first
+
+    if other_text and len(other_text) <= avail:
+        return f"{other_text}\n\nUser utterance: {utt}"
+    return utt
+
+
 def _call_local_8b_router(utterance: str, delta_context: str | None = None, timeout: float = 15.0) -> tuple[dict[str, Any] | None, str]:
     """Route one command through local Llama-3 8B (akira_api or akira_mech) on :8081.
 
@@ -1997,14 +2046,14 @@ def _call_local_8b_router(utterance: str, delta_context: str | None = None, time
 
     import servant_clients
     tier, adapter_name = _pick_local_adapter(utterance)
-    safe_delta = _sanitize_delta_context(delta_context)
-    user_content = f"{safe_delta}\n\nUser utterance: {utterance.strip()}" if safe_delta else utterance.strip()
+    sys_prompt = _build_local_8b_router_prompt()
+    user_content = _fit_local_8b_context(sys_prompt, utterance, delta_context, ctx_limit=2048, max_out=220)
 
     t0 = time.perf_counter()
     try:
         raw = servant_clients.call_openai_compatible(
             tier,
-            system=_build_local_8b_router_prompt(),
+            system=sys_prompt,
             user=user_content,
             max_tokens=220,
             json_mode=True,
@@ -2025,7 +2074,7 @@ def _call_local_8b_router(utterance: str, delta_context: str | None = None, time
         "model": f"local-8b:{adapter_name}",
         "param_class": "8B-LoRA",
         "endpoint": f"{tier.base_url}/chat/completions",
-        "delta_context_sent": safe_delta or None,
+        "delta_context_sent": user_content if delta_context else None,
         "user_content_sent": user_content,
         "groq_latency_ms": elapsed_ms,
         "raw_reply": raw,

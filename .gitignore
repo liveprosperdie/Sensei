@@ -75,3 +75,4 @@ voice_engine_branch/
 memory/logs/
 memory/egress_log.jsonl
 memory/.stt_notice_shown
+memory/

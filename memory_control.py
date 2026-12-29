@@ -63,11 +63,13 @@ def log_turn(user_text: str, assistant_response: str, actions: list | None = Non
             action_desc = []
             for a in actions:
                 if isinstance(a, dict):
-                    act = a.get("action", "")
-                    param = a.get("parameter")
-                    action_desc.append(f"`{act}|{param}`" if param else f"`{act}`")
+                    act = str(a.get("action") or "").strip()
+                    if act:
+                        action_desc.append(f"`{act}`")
                 else:
-                    action_desc.append(f"`{a}`")
+                    act = str(a).split("|", 1)[0].strip()
+                    if act:
+                        action_desc.append(f"`{act}`")
             if action_desc:
                 lines.append(f"- **Actions**: {', '.join(action_desc)}")
         lines.append("")
