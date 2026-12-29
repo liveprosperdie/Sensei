@@ -868,6 +868,24 @@ def _announce_background() -> bool:
 
 # ── Action execution ───────────────────────────────────────────────────────��──
 
+def _refusal_alternative(action: str, parameter: str | None = None) -> str:
+    """Helpful suggestion of what Akira CAN do instead when an action is refused."""
+    act = (action or "").strip().lower()
+    if act == "close_application":
+        return "Instead, name a single non-system app like 'close Chrome' or 'close Notepad'."
+    if act in ("delete_files", "write_file", "edit_file", "create_file", "move_files", "copy_files", "organize_folder"):
+        return "Instead, I can open a folder in File Explorer or work on files in your Desktop, Documents, or Downloads."
+    if act == "github_control":
+        return "Instead, I can read repos, create branches, commit to non-main branches, or open issues and PRs."
+    if act in ("open_url", "new_tab", "open_site_tab"):
+        return "Instead, give me a standard http/https URL or ask me to search the web."
+    if act in ("open_file", "open_application"):
+        return "Instead, ask me to open a known installed app or a local document in your user folders."
+    if act in ("kill_process", "shutdown_pc", "restart_pc", "hibernate_pc", "sleep_pc"):
+        return "Instead, I can close a specific app gracefully or lock your screen."
+    return "Instead, try rephrasing or ask me to open the app or folder for you."
+
+
 def _guard_refusal_text(action: str, outcome) -> str:
     """Spoken text for a step the guard stopped BEFORE it ran.
 
@@ -876,7 +894,8 @@ def _guard_refusal_text(action: str, outcome) -> str:
     text be spoken over an action that never happened.
     """
     why = "; ".join(outcome.verdict.reasons) or "it looked unsafe"
-    return f"I didn't run {action.replace('_', ' ')} — {why}."
+    alt = _refusal_alternative(action)
+    return f"I didn't run {action.replace('_', ' ')} — {why}. {alt}"
 
 
 def _guard_flag_pending(action: str, outcome, confirmed: bool = False) -> str:
@@ -940,20 +959,8 @@ def _guard_gated(actions: list[dict]) -> tuple[list[dict], list[str]]:
 
         action = str(step.get("action") or "").strip()
 
-        # Every gated step goes on to the spoken confirmation prompt, so an
-        # unproven action is offered ON PROBATION (supervised by the human yes)
-        # in BOTH LIGHT and HEAVY modes. The reliability protocol stays ON.
-        if load_mode.reliability_gate_enabled() and not reliability.cleared(action):
-            left = reliability.remaining(action)
-            print(f"[reliability] {action} on probation: {left} clean run(s) to go")
-            notes.append(
-                f"Heads up: {action.replace('_', ' ')} hasn't cleared the "
-                f"{reliability.THRESHOLD}-run reliability protocol yet "
-                f"({left} to go), so I'll keep asking you to confirm it.")
-
-        # execute=no-op: this is a validation pass only. Nothing may run before
-        # the user has confirmed, so the callable must be inert by construction
-        # rather than by the router happening not to call it.
+        # execute=no-op: validation pass FIRST so a BLOCKED step is rejected
+        # immediately without probation noise and NEVER offered an approve prompt.
         try:
             outcome = action_router.run_guarded(step, lambda: None)
         except Exception as _gated_err:
@@ -964,14 +971,22 @@ def _guard_gated(actions: list[dict]) -> tuple[list[dict], list[str]]:
                 executed=False
             )
         if outcome.blocked:
-            why = "; ".join(outcome.verdict.reasons) or "it looked malformed"
+            why = "; ".join(outcome.verdict.reasons) or "it looked unsafe"
             name = str(step.get("action") or "that").replace("_", " ")
+            alt = _refusal_alternative(action, step.get("parameter"))
             print(f"[guard] gated BLOCK, not offering {name}: {why}")
-            notes.append(f"I'm not going to offer {name} — {why}.")
+            notes.append(f"I can't run {name} — {why}. {alt}")
             continue
         if outcome.flagged:
             print(f"[guard] gated FLAG on {step.get('action')}: "
                   f"{'; '.join(outcome.verdict.reasons)}")
+
+        # Log reliability probation internally for gated confirm-once actions
+        # (never emit probation prompts for no-confirm or blocked actions).
+        if load_mode.reliability_gate_enabled() and not reliability.cleared(action):
+            left = reliability.remaining(action)
+            print(f"[reliability] {action} on probation: {left} clean run(s) to go")
+
         kept.append(step)
     return kept, notes
 
@@ -1149,13 +1164,36 @@ def run_actions(response: dict, step_results: dict | None = None,
         if not outcome.executed:
             # Serial path refused before running. Nothing happened, so this is a
             # clean failure: report it and let depends_on skip the rest.
+            # A hard BLOCK must NEVER become a pending approval prompt; only a
+            # non-blocked FLAG may be confirmed on retry.
             result = _guard_refusal_text(step["action"], outcome)
-            _pending_blocked_action = {"action": step["action"], "parameter": parameter}
+            if not outcome.blocked:
+                _pending_blocked_action = {"action": step["action"], "parameter": parameter}
             if step_id:
                 step_results[step_id] = None
                 failed_ids.add(step_id)
             results.append(result)
             continue
+
+        # Confirm ONCE: if this step was ALREADY explicitly confirmed by the user
+        # in this turn and the handler returned a self-gating closure (e.g. sleep_pc,
+        # write_file), run the closure directly through run_guarded(confirmed=True)
+        # instead of prompting a second time.
+        if (confirmed and isinstance(result, dict)
+                and result.get("needs_confirmation") and callable(result.get("_execute"))):
+            follow_outcome = action_router.run_guarded(
+                {"action": step["action"], "parameter": parameter},
+                result["_execute"],
+                confirmed=True,
+            )
+            if not follow_outcome.executed:
+                result = _guard_refusal_text(step["action"], follow_outcome)
+                if step_id:
+                    step_results[step_id] = None
+                    failed_ids.add(step_id)
+                results.append(result)
+                continue
+            result = follow_outcome.result
 
         # NOTE ON ORDER: the mid-flight guard flag is handled AFTER the two
         # confirmation-pause branches below, not before them. A self-gating

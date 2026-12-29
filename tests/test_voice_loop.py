@@ -348,16 +348,16 @@ def test_youtube_play_close_all_confirmations_no_hallucination_and_recent_turns(
         assert "close all" in env["response"].lower()
         assert not env.get("actions")
 
-    # 3. Confirmations name action and target
+    # 3. Confirmations name action and target (for gated power/overwrite/kill actions)
     assert akira._confirmation_prompt([{"action": "close_application", "parameter": "brave"}]) == "Close Brave?"
     assert akira._confirmation_prompt([{"action": "sleep_pc", "parameter": ""}]) == "Put your PC to sleep?"
     assert akira._confirmation_prompt([{"action": "delete_files", "parameter": "notes.txt"}]) == "Delete notes.txt?"
     guarded, _ = akira.guard_action_envelope({
         "mode": "command",
-        "actions": [{"action": "close_application", "parameter": "brave"}],
+        "actions": [{"action": "write_file", "parameter": "notes.txt|hello"}],
         "confirmation_message": "Are you sure?",
     })
-    assert guarded["confirmation_message"] == "Close Brave?"
+    assert guarded["confirmation_message"] == "Overwrite notes.txt?"
 
     # 4. Routing failure says so plainly — NEVER escalates to chat brain to hallucinate
     with patch("tiered_classifier._call_groq_router", return_value={"escalate": True, "reason": "groq_call_failed: 400"}), \
@@ -399,7 +399,14 @@ def test_shared_dangerous_actions_union_between_voice_and_text():
 
     assert guard_rules.is_dangerous_step is akira._is_dangerous_step
     assert guard_rules.is_dangerous_step is text_mode._is_dangerous_step
-    for act in ("forget", "delete_files", "kill_process", "write_file", "edit_file", "shutdown_pc", "restore_files", "set_volume"):
+    # No-confirm everyday actions (open, search, play, click, volume, screenshot, graceful close)
+    for no_confirm in ("open_application", "web_search", "youtube_control", "click",
+                       "adjust_volume", "set_volume", "screenshot", "close_application"):
+        assert no_confirm not in guard_rules.DANGEROUS_ACTIONS
+        assert guard_rules.is_dangerous_step({"action": no_confirm, "parameter": "x"}) is False
+
+    # Confirm-once dangerous actions (power, overwrite, force kill, forget)
+    for act in ("forget", "kill_process", "write_file", "edit_file", "shutdown_pc", "sleep_pc", "restart_pc", "restore_files"):
         assert act in guard_rules.DANGEROUS_ACTIONS
         assert guard_rules.is_dangerous_step({"action": act, "parameter": "x"}) is True
 

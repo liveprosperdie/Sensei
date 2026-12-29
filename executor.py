@@ -3555,7 +3555,7 @@ def github_control(action: str, parameter: str | None = None) -> dict:
             "url": url,
             "message": (
                 f"I don't delete branches directly — I've opened the branches page for {repo}. "
-                f"Find '{branch_name}' and now you can delete it yourself."
+                f"Find '{branch_name}' and press Delete if you want it gone (you can delete it yourself)."
             ),
         }
 
@@ -3573,7 +3573,7 @@ def github_control(action: str, parameter: str | None = None) -> dict:
             "url": url,
             "message": (
                 f"I don't delete repositories directly — I've opened the settings Danger Zone for {repo}. "
-                f"Now you can delete it yourself."
+                f"Press Delete if you want it gone (you can delete it yourself)."
             ),
         }
 
@@ -3790,23 +3790,31 @@ def _check_protected_path(
         return f"Blocked unsafe path '{expanded}'."
 
     candidates = [os.path.normpath(expanded)]
-    try:
-        real = os.path.realpath(expanded)
-        if real not in candidates:
-            candidates.append(real)
-    except Exception:
-        pass
+    # Only resolve against CWD via realpath when expanded is absolute or has path
+    # separators/drive prefix; bare search names like "report" or "notes.txt" are
+    # resolved against user folders (root/Desktop/Downloads) and re-checked after.
+    is_path_like = os.path.isabs(expanded) or any(ch in expanded for ch in ("\\", "/", ":"))
+    if is_path_like:
+        try:
+            real = os.path.realpath(expanded)
+            if real not in candidates:
+                candidates.append(real)
+        except Exception:
+            pass
 
     import security_guard
     for cand in candidates:
         if block_system:
             for pattern in security_guard.SYSTEM_DIR_PATTERNS:
                 if pattern.search(cand):
-                    return f"Refusing to {action_label} protected system path or drive root '{cand}'."
+                    return (f"Refusing to {action_label} protected system path or drive root '{cand}'. "
+                            f"Instead, I can work with files in your Desktop, Documents, or Downloads.")
         if block_startup and _is_startup_folder(cand):
-            return f"Refusing to {action_label} Windows Startup folder path '{cand}'."
-        if block_codebase and security_guard.is_codebase_path(cand):
-            return f"Refusing to {action_label} Akira's source code path '{cand}' — strictly not permitted."
+            return (f"Refusing to {action_label} Windows Startup folder path '{cand}'. "
+                    f"Instead, I can save or manage files in your Documents or Desktop.")
+        if block_codebase and is_path_like and security_guard.is_codebase_path(cand):
+            return (f"Refusing to {action_label} Akira's source code path '{cand}' — strictly not permitted. "
+                    f"Instead, I can read those files or work on files in your user folders.")
     return None
 
 
@@ -4833,6 +4841,20 @@ def delete_files(parameter: str | None = None) -> dict:
         terr = _check_protected_path(t, action_label="delete")
         if terr:
             return {"success": False, "message": terr}
+    # Ambiguous name without an explicit glob wildcard: list matches and ask.
+    has_glob = bool(spec and any(ch in spec for ch in ("*", "?", "[")))
+    if len(targets) > 1 and not has_glob:
+        shown_list = _enumerate_files(targets, limit=6)
+        return {
+            "success": False,
+            "speak": True,
+            "ambiguous": True,
+            "matches": targets[:8],
+            "message": (
+                f"'{spec}' matched {len(targets)} items: {shown_list}. "
+                f"Which one should I open in File Explorer for you?"
+            ),
+        }
     first_target = os.path.normpath(targets[0])
     if os.environ.get("AKIRA_HEADLESS_TEST") != "1":
         try:
@@ -4850,7 +4872,7 @@ def delete_files(parameter: str | None = None) -> dict:
         "targets": targets,
         "message": (
             f"I don't delete files or folders directly — I've opened File Explorer and highlighted "
-            f"{shown} for you. Now you can delete it yourself."
+            f"{shown}. Press Delete if you want it gone (you can delete it yourself)."
         ),
     }
 
@@ -6277,7 +6299,8 @@ def _close_single_app(name: str):
 
 def close_application(parameter: str):
     if (parameter or "").strip().lower() == "all":
-        return "Closing all applications at once is blocked for safety. Name the specific app you want to close."
+        return ("Closing all applications at once is blocked for safety. "
+                "Instead, name a specific app like 'close Chrome' or 'close Notepad' and I'll close it for you.")
     apps = [p.strip() for p in (parameter or "").split(",") if p.strip()]
     if not apps:
         fg = get_foreground_app()

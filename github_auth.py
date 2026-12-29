@@ -105,23 +105,32 @@ def check_operation(
         return True, False, "read operation allowed"
 
     if act in BLOCKED_ACTIONS:
-        return False, False, f"GitHub action '{act}' is blocked by policy."
+        return False, False, (
+            f"GitHub action '{act}' is blocked by policy. "
+            f"Instead, I can read repos, create branches, commit to non-main branches, or open issues and pull requests."
+        )
 
     if act in COMMIT_ACTIONS:
         branch = _extract_target_branch(parameter)
         if not branch:
-            return False, False, "Commit blocked: specify a non-main target branch."
+            return False, False, "Commit blocked: specify a non-main target branch (e.g. 'feature-x')."
         protected = set(PROTECTED_BRANCHES)
         if default_branch:
             protected.add(default_branch.strip().lower())
         if branch in protected:
-            return False, False, f"Commit blocked: direct commits to '{branch}' are not allowed."
+            return False, False, (
+                f"Commit blocked: direct commits to '{branch}' are not allowed. "
+                f"Instead, I can create a feature branch, commit there, and open a pull request."
+            )
         return True, True, f"commit to branch '{branch}' requires confirmation"
 
     if act in WRITE_ACTIONS:
         return True, True, f"GitHub write '{act}' requires confirmation"
 
-    return False, False, f"GitHub action '{act or 'unknown'}' is not allowed by policy."
+    return False, False, (
+        f"GitHub action '{act or 'unknown'}' is not allowed by policy. "
+        f"Instead, I can read repos, create branches, commit to non-main branches, or open issues and pull requests."
+    )
 
 
 def is_write_action(action: str | None) -> bool:

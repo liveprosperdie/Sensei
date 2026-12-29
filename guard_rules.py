@@ -389,16 +389,16 @@ def _risky_pattern() -> re.Pattern | None:
 
 
 # Dangerous actions — single shared safety-net union for voice (akira.py) and
-# text mode (text_mode.py). Stricter union of both sets + system_control.TIER2_ACTIONS.
+# text mode (text_mode.py).
+# Confirm ONCE for: power actions, overwriting, force kill, uninstall, sending/risky writes.
+# No confirmation for: open, search, play, click, volume, screenshot, graceful app close,
+# or non-destructive Explorer handoffs (which never delete data).
 DANGEROUS_ACTIONS = frozenset({
-    "close_application", "shutdown", "restart", "hibernate",
-    "edit_file", "uninstall_application",
-    "write_file",       # overwrites file content — gated same as edit_file
-    "wipe_all_memory",  # deletes all logs and core profile — gated
-    "forget",           # deletes local memory notes — always confirmation-gated
-    "delete_files", "kill_process", "restore_files", "set_volume",
-    "clear_temp_files", "empty_recycle_bin", "clear_browser_cache", "run_disk_cleanup",
+    "shutdown", "restart", "hibernate",
     "sleep_pc", "hibernate_pc", "shutdown_pc", "restart_pc", "sign_out",
+    "write_file", "edit_file",
+    "kill_process", "uninstall_application",
+    "restore_files", "forget",
 })
 
 RISKY_SHOPPING_PARAMS = frozenset({

@@ -1568,7 +1568,7 @@ def _powerpoint(sub: str, parameter: str | None) -> dict:
                 pass
             return _ok(
                 f"I don't delete slides directly — I've navigated to slide {n} in PowerPoint "
-                f"and selected it. Now you can delete it yourself.",
+                f"and selected it. Press Delete if you want it gone (you can delete it yourself).",
                 handoff=True,
             )
         except Exception as e:

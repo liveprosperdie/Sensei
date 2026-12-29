@@ -180,8 +180,8 @@ def calendar_control(action: str, parameter: str | None = None) -> dict:
                 "speak": True,
                 "handoff": True,
                 "message": (
-                    f"I don't delete calendar events directly — I've opened Google Calendar for '{parts[0]}' "
-                    f"so now you can delete it yourself."
+                    f"I don't delete calendar events directly — I've opened Google Calendar for '{parts[0]}'. "
+                    f"Press Delete if you want it gone (you can delete it yourself)."
                 ),
             }
 

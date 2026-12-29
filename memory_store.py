@@ -404,15 +404,51 @@ def action_recall(parameter) -> dict:
 
 
 def action_forget(parameter) -> dict:
+    """Non-destructive handoff for forget: locates matching note file(s) and opens
+    File Explorer so the user can edit or delete them. Never deletes."""
     q = (parameter or "").strip() if isinstance(parameter, str) else ""
     if not _tokens(q):
-        return {"success": False, "message": "Tell me which note to forget."}
-    try:
-        n = forget(q)
-    except Exception as e:
-        return {"success": False, "message": f"I couldn't forget that: {e}"}
-    return {"success": True, "speak": True, "message": (
-        f"Done. I removed {n} note{'s' if n != 1 else ''} from my local memory."
-        if n else "I didn't find any matching notes."),
-        "private": True, "detail": f"forget: {n} removed"}
+        return {"success": False, "private": True,
+                "message": "Tell me which saved note you want to locate — I can open its file in File Explorer for you."}
+    migrate_legacy()
+    matching_files: list[str] = []
+    with _lock:
+        seen_topics: list[str] = []
+        for t, _idx, _text in _match_all(q):
+            if t not in seen_topics:
+                seen_topics.append(t)
+        matching_files = [_topic_path(t) for t in seen_topics]
+    if not matching_files:
+        return {
+            "success": True, "speak": True, "private": True,
+            "message": "I didn't find any matching notes. Ask 'what do you remember' to check your saved notes.",
+            "detail": "forget: 0 matches",
+        }
+    if len(matching_files) > 1:
+        names = ", ".join(os.path.basename(p) for p in matching_files[:6])
+        return {
+            "success": False, "speak": True, "private": True, "ambiguous": True,
+            "matches": matching_files[:6],
+            "message": f"That matched {len(matching_files)} note files: {names}. Which one should I open in File Explorer?",
+            "detail": f"forget: {len(matching_files)} files matched",
+        }
+    target = os.path.normpath(matching_files[0])
+    if os.environ.get("AKIRA_HEADLESS_TEST") != "1":
+        try:
+            import subprocess
+            if os.name == "nt":
+                subprocess.Popen(["explorer.exe", f"/select,{target}"])
+            else:
+                subprocess.Popen(["xdg-open", os.path.dirname(target)])
+        except Exception:
+            pass
+    return {
+        "success": True, "speak": True, "handoff": True, "private": True,
+        "targets": [target],
+        "message": (
+            f"I don't delete saved notes directly — I've opened File Explorer and selected "
+            f"{os.path.basename(target)}. Press Delete if you want it gone (you can delete it yourself)."
+        ),
+        "detail": "forget: handoff opened",
+    }
 

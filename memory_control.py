@@ -170,39 +170,56 @@ def search_memory(query: str) -> dict:
     msg = f"I found some matches in your memory logs:\n\n{combined}"
     return {"success": True, "speak": True, "message": msg}
 
+def _open_in_explorer(path: str, select_file: bool = False) -> None:
+    if os.environ.get("AKIRA_HEADLESS_TEST") == "1":
+        return
+    try:
+        import subprocess
+        norm = os.path.normpath(path)
+        if os.name == "nt":
+            if select_file:
+                subprocess.Popen(["explorer.exe", f"/select,{norm}"])
+            else:
+                subprocess.Popen(["explorer.exe", norm])
+        else:
+            subprocess.Popen(["xdg-open", os.path.dirname(norm) if select_file else norm])
+    except Exception as e:
+        print(f"[memory_control] Explorer handoff error: {e}")
+
+
 def forget_today() -> dict:
-    """Deletes today's log file."""
+    """Non-destructive handoff: locates today's log file and opens it in Explorer."""
     path = _today_log_path()
     if os.path.exists(path):
-        os.remove(path)
-        return {"success": True, "speak": True, "message": "I have deleted all memory logs for today."}
-    return {"success": True, "speak": True, "message": "There were no memory logs saved for today."}
+        _open_in_explorer(path, select_file=True)
+        return {
+            "success": True,
+            "speak": True,
+            "handoff": True,
+            "targets": [path],
+            "message": (
+                f"I don't delete memory logs directly — I've opened File Explorer and selected "
+                f"{os.path.basename(path)}. Press Delete if you want it gone (you can delete it yourself)."
+            ),
+        }
+    return {
+        "success": True,
+        "speak": True,
+        "message": "There are no memory logs saved for today. I can open your memory folder if you'd like to review older logs.",
+    }
+
 
 def wipe_all_memory() -> dict:
-    """Deletes all daily logs and resets the core profile."""
-    try:
-        log_files = glob.glob(os.path.join(LOGS_DIR, "*.md"))
-        for f in log_files:
-            os.remove(f)
-            
-        core = os.path.join(MEMORY_DIR, "core_profile.md")
-        if os.path.exists(core):
-            with open(core, "w", encoding="utf-8") as f:
-                f.write("# Akira Core Profile\n*Memory wiped.*\n")
-
-        try:
-            import memory_store
-            memory_store.clear_all()
-        except Exception:
-            pass
-
-        # Also wipe procedural memory store
-        try:
-            import procedural_memory as pm
-            pm.get_store().clear_all()
-        except Exception:
-            pass
-
-        return {"success": True, "speak": True, "message": "I have completely wiped my memory logs and core profile."}
-    except Exception as e:
-        return {"success": False, "message": f"Failed to wipe memory: {e}"}
+    """Non-destructive handoff: opens the memory directory in File Explorer instead of deleting."""
+    os.makedirs(MEMORY_DIR, exist_ok=True)
+    _open_in_explorer(MEMORY_DIR, select_file=False)
+    return {
+        "success": True,
+        "speak": True,
+        "handoff": True,
+        "targets": [MEMORY_DIR],
+        "message": (
+            f"I don't wipe memory history directly — I've opened your memory folder ({MEMORY_DIR}) "
+            f"in File Explorer. Press Delete if you want it gone (you can delete it yourself)."
+        ),
+    }

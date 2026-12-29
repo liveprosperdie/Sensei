@@ -483,7 +483,7 @@ def clear_temp_files(parameter: str = "") -> dict:
         "targets": targets,
         "message": (
             f"I don't delete files directly — I've opened your Temp folder ({targets[0]}) "
-            f"in File Explorer. Now you can delete the temporary files yourself."
+            f"in File Explorer. Press Delete if you want it gone (you can delete it yourself)."
         ),
     }
 
@@ -502,7 +502,7 @@ def empty_recycle_bin(parameter: str = "") -> dict:
         "handoff": True,
         "message": (
             "I don't empty the Recycle Bin directly — I've opened the Recycle Bin for you. "
-            "Now you can delete the items yourself."
+            "Press Delete if you want it gone (you can delete it yourself)."
         ),
     }
 
@@ -673,13 +673,14 @@ TIER1_ACTIONS = {
     "toggle_bluetooth":   toggle_bluetooth,
     "lock_pc":            lock_pc,
     "performance_stats":  performance_stats,
-}
-
-TIER2_ACTIONS = {
+    # Non-destructive UI/Explorer handoffs — never delete data themselves
     "clear_temp_files":     clear_temp_files,
     "empty_recycle_bin":    empty_recycle_bin,
     "clear_browser_cache":  clear_browser_cache,
     "run_disk_cleanup":     run_disk_cleanup,
+}
+
+TIER2_ACTIONS = {
     "sleep_pc":             sleep_pc,
     "hibernate_pc":         hibernate_pc,
     "sign_out":             sign_out,

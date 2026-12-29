@@ -132,7 +132,7 @@ def slides_control(action: str, parameter: str | None = None) -> dict:
             "url": url,
             "message": (
                 f"I don't delete presentations directly — I've opened the presentation ({parts[0].strip()}) "
-                f"in your browser so now you can delete it yourself."
+                f"in your browser. Press Delete if you want it gone (you can delete it yourself)."
             ),
         }
 

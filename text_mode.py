@@ -78,16 +78,30 @@ def _result_text(res) -> str:
     return str(res or "")
 
 
-def _handle_executed(step_obj: dict, outcome) -> tuple[bool, str]:
+def _handle_executed(step_obj: dict, outcome, *, already_confirmed: bool = False) -> tuple[bool, str]:
     """Show a finished step. NEVER claim success unless the executor returned success.
 
-    A self-gating action (move/organize/rename/sleep/close...) returns
-    needs_confirmation INSTEAD of acting: the user's REAL reply is asked here,
-    and only a 'y' runs its closure — through the router again.
+    A self-gating action (move/organize/rename/sleep/force-kill/scripts...) returns
+    needs_confirmation INSTEAD of acting. If already_confirmed=True (the user just
+    approved this exact step in this turn), execute the closure right away so the
+    user confirms ONCE instead of twice.
     """
     res = outcome.result
     if isinstance(res, dict) and callable(res.get("_execute")) and (
             res.get("needs_confirmation") or res.get("needs_click_confirmation")):
+        if already_confirmed and res.get("needs_confirmation"):
+            done = action_router.run_guarded(
+                {"action": step_obj["action"], "parameter": step_obj.get("parameter")},
+                res["_execute"], confirmed=True)
+            if done.executed:
+                ok = _result_succeeded(done.result)
+                txt = _result_text(done.result) or ("Done." if ok else "Action did not succeed.")
+                print(f"{'✅' if ok else '❌'} {txt}")
+                return ok, txt
+            msg = _akira_mod._guard_refusal_text(step_obj["action"], done)
+            print(f"🚫 {msg}")
+            return False, msg
+
         prompt = (res.get("confirm_message") or res.get("message")
                   or (f"Are you sure you want to click '{res.get('element_text')}'?"
                       if res.get("needs_click_confirmation") else _akira_mod._confirmation_prompt([step_obj])))
@@ -101,7 +115,7 @@ def _handle_executed(step_obj: dict, outcome) -> tuple[bool, str]:
                 txt = _result_text(done.result) or ("Done." if ok else "Action did not succeed.")
                 print(f"{'✅' if ok else '❌'} {txt}")
                 return ok, txt
-            msg = "Guard blocked even after confirmation."
+            msg = _akira_mod._guard_refusal_text(step_obj["action"], done)
             print(f"🚫 {msg}")
             return False, msg
         msg = "Action cancelled."
@@ -198,8 +212,7 @@ def handle_utterance(user_input: str, session_id: str = "text_mode") -> dict:
             _ok, txt = _handle_executed(step_obj, outcome)
             outcome_texts.append(txt)
         elif outcome.verdict.decision == "block":
-            why = "; ".join(outcome.verdict.reasons) or "blocked by Guard"
-            msg = f"Action BLOCKED by Guard ({why}) — not running."
+            msg = _akira_mod._guard_refusal_text(action_name, outcome)
             print(f"🚫 {msg}")
             outcome_texts.append(msg)
         else:
@@ -229,10 +242,10 @@ def handle_utterance(user_input: str, session_id: str = "text_mode") -> dict:
                 recorded_actions.append(step_obj)
                 confirm_outcome = _run_step(step_obj, confirmed=True)
                 if confirm_outcome.executed:
-                    _ok, txt = _handle_executed(step_obj, confirm_outcome)
+                    _ok, txt = _handle_executed(step_obj, confirm_outcome, already_confirmed=True)
                     outcome_texts.append(txt)
                 else:
-                    msg = f"Guard blocked '{step_obj['action']}' even after confirmation."
+                    msg = _akira_mod._guard_refusal_text(step_obj["action"], confirm_outcome)
                     print(f"🚫 {msg}")
                     outcome_texts.append(msg)
         else:

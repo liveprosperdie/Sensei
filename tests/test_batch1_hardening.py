@@ -202,3 +202,67 @@ def test_type_text_insert_text_clipboard_only_no_generate_and_undo():
         assert executor._prev_clipboard is None
 
 
+def test_delete_handoffs_ambiguous_listing_no_probation_and_blocked_never_prompts(tmp_path, monkeypatch):
+    import akira
+    import memory_control
+    import memory_store
+    import text_mode
+
+    monkeypatch.setenv("AKIRA_HEADLESS_TEST", "1")
+    monkeypatch.setenv("AKIRA_MEMORY_DIR", str(tmp_path / "mem"))
+
+    # 1. Ambiguous delete_files lists matches and asks; single file returns Press Delete handoff
+    f1 = tmp_path / "report_draft.txt"
+    f2 = tmp_path / "report_final.txt"
+    f1.write_text("a", encoding="utf-8")
+    f2.write_text("b", encoding="utf-8")
+    r_amb = executor.delete_files(f"report|{tmp_path}")
+    assert r_amb["success"] is False
+    assert "report_draft.txt" in r_amb["message"] and "report_final.txt" in r_amb["message"]
+    assert "which" in r_amb["message"].lower()
+    assert f1.exists() and f2.exists()
+
+    r_one = executor.delete_files(str(f1))
+    assert r_one["success"] is True and r_one.get("handoff") is True
+    assert "press delete if you want it gone" in r_one["message"].lower()
+    assert f1.exists()  # never deleted
+
+    # 2. memory_store.action_forget & memory_control.wipe_all_memory / forget_today never delete
+    memory_store.remember("my exam is monday", "school")
+    r_f = memory_store.action_forget("exam")
+    assert r_f["success"] is True and r_f.get("handoff") is True
+    assert "press delete if you want it gone" in r_f["message"].lower()
+    assert memory_store.count() == 1
+
+    r_wipe = memory_control.wipe_all_memory()
+    assert r_wipe["success"] is True and r_wipe.get("handoff") is True
+    assert "press delete if you want it gone" in r_wipe["message"].lower()
+    assert memory_store.count() == 1
+
+    # 3. Blocked action NEVER shows an approve prompt and suggests an alternative
+    with patch("builtins.input", side_effect=AssertionError("blocked action must never prompt")), \
+         patch("routing_pipeline.route_utterance", return_value={
+             "mode": "command",
+             "actions": [{"action": "github_control", "parameter": "commit|main|README.md"}],
+             "response": "Committing.",
+         }):
+        res = text_mode.handle_utterance("commit to main", session_id="t_blk")
+        assert "instead" in res["result"].lower()
+
+    # 4. No probation spam on no-confirm actions & single confirmation for sleep_pc
+    import system_control
+    with patch.object(system_control.subprocess, "Popen") as mock_popen, \
+         patch.object(system_control.time, "sleep"), \
+         patch("builtins.input", return_value="y") as mock_in, \
+         patch("routing_pipeline.route_utterance", return_value={
+             "mode": "command",
+             "actions": [{"action": "sleep_pc", "parameter": ""}],
+             "response": "Sleeping.",
+         }):
+        res_sleep = text_mode.handle_utterance("sleep the pc", session_id="t_slp")
+        assert mock_in.call_count == 1  # confirmed ONCE, not twice
+        mock_popen.assert_called_once()
+        assert "probation" not in res_sleep["result"].lower()
+
+
+
