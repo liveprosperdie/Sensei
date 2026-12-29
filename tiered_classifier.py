@@ -1888,6 +1888,83 @@ def _build_local_8b_router_prompt() -> str:
     )
 
 
+def _translate_local_8b_output(parsed: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    """Translate native akira_api / akira_mech JSON outputs into today's envelope.
+
+    The adapters emit two legacy shapes:
+      1. Flat single-action (akira_mech):
+         {"action": "click", "parameter": "Submit button"}
+      2. Action-name-in-mode (akira_api):
+         {"mode": "youtube_control", "actions": [{"action": "play", "parameter": "bekhauf"}]}
+         {"mode": "web_search",      "actions": [{"action": "search", "parameter": "keyboards"}]}
+
+    Every translated envelope is STILL validated by _validate_groq_envelope,
+    guard_rules.validate, action_guard, and action_router.run_guarded.
+    """
+    if not isinstance(parsed, dict):
+        return None, "local_8b_not_dict"
+    if parsed.get("escalate"):
+        return None, f"local_8b_unsure: {parsed.get('reason', 'escalate')}"
+
+    raw_mode = str(parsed.get("mode") or "").strip().lower()
+    if raw_mode in ("unsupported_intent", "no_match", "info"):
+        return None, f"local_8b_{raw_mode}"
+
+    # Already current envelope shape
+    if raw_mode == "command" and isinstance(parsed.get("actions"), list) and parsed["actions"]:
+        return parsed, "ok"
+
+    # Shape 1: flat single-action {"action": ..., "parameter": ...}
+    if not raw_mode and parsed.get("action"):
+        act = str(parsed.get("action")).strip().lower()
+        if act in ("unsupported_intent", "no_match", "inform"):
+            return None, f"local_8b_{act}"
+        param = parsed.get("parameter")
+        param_str = "" if param is None else str(param).strip()
+        if param_str.lower() == "none":
+            param_str = ""
+        return {
+            "mode": "command",
+            "action": act,
+            "parameter": param_str,
+            "actions": [{"action": act, "parameter": param_str}],
+            "response": str(parsed.get("response") or "").strip() or f"Running {act}.",
+        }, "ok"
+
+    # Shape 2: action name placed inside "mode" (akira_api)
+    raw_actions = parsed.get("actions")
+    if raw_mode and raw_mode not in ("command", "conversation") and isinstance(raw_actions, list) and raw_actions:
+        if raw_mode == "search" and isinstance(raw_actions[0], dict):
+            a0 = raw_actions[0]
+            if str(a0.get("action") or "").strip().lower() == "web_search":
+                return {
+                    "mode": "command",
+                    "actions": [{"action": "web_search", "parameter": str(a0.get("parameter") or "").strip()}],
+                    "response": str(parsed.get("response") or "").strip() or "Searching.",
+                }, "ok"
+        translated: list[dict[str, str]] = []
+        for item in raw_actions:
+            if not isinstance(item, dict):
+                continue
+            sub = str(item.get("action") or "").strip().lower()
+            sub_p = str(item.get("parameter") or "").strip()
+            if raw_mode == "youtube_control":
+                combined = f"{sub} {sub_p}".strip() if sub else sub_p
+            elif raw_mode == "web_search":
+                combined = sub_p or sub
+            else:
+                combined = f"{sub}|{sub_p}" if sub and sub_p else (sub_p or sub)
+            translated.append({"action": raw_mode, "parameter": combined})
+        if translated:
+            return {
+                "mode": "command",
+                "actions": translated,
+                "response": str(parsed.get("response") or "").strip() or f"Running {raw_mode}.",
+            }, "ok"
+
+    return None, "local_8b_non_command"
+
+
 def _call_local_8b_router(utterance: str, delta_context: str | None = None, timeout: float = 15.0) -> tuple[dict[str, Any] | None, str]:
     """Route one command through local Llama-3 8B (akira_api or akira_mech) on :8081.
 
@@ -1937,12 +2014,11 @@ def _call_local_8b_router(utterance: str, delta_context: str | None = None, time
         "is_escalation": False,
     })
 
-    if parsed.get("escalate"):
-        return None, f"local_8b_unsure: {parsed.get('reason', 'escalate')}"
-    if parsed.get("mode") != "command":
-        return None, "local_8b_non_command"
+    translated, reason = _translate_local_8b_output(parsed)
+    if translated is None:
+        return None, reason
 
-    validated = _validate_groq_envelope(parsed)
+    validated = _validate_groq_envelope(translated)
     if validated.get("escalate"):
         return None, f"local_8b_invalid: {validated.get('reason', 'validation_failed')}"
 

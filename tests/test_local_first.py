@@ -119,3 +119,30 @@ def test_youtube_nth_video_rules_and_watch_verification():
         msg2 = executor.youtube_control("play lofi")
         assert not msg2.startswith("Playing")
         assert "watch page" in msg2.lower()
+
+
+def test_translate_local_8b_output_handles_both_adapter_shapes():
+    # Shape 1: akira_mech flat single-action JSON
+    env1, r1 = tc._translate_local_8b_output({"action": "click", "parameter": "Subscribe button"})
+    assert r1 == "ok" and env1["mode"] == "command"
+    assert env1["actions"] == [{"action": "click", "parameter": "Subscribe button"}]
+
+    # Shape 2: akira_api action-in-mode JSON
+    env2, r2 = tc._translate_local_8b_output({
+        "mode": "youtube_control",
+        "actions": [{"action": "play", "parameter": "bekhauf"}],
+    })
+    assert r2 == "ok" and env2["mode"] == "command"
+    assert env2["actions"] == [{"action": "youtube_control", "parameter": "play bekhauf"}]
+
+    env3, r3 = tc._translate_local_8b_output({
+        "mode": "search",
+        "actions": [{"action": "web_search", "parameter": "python dataclasses"}],
+    })
+    assert r3 == "ok" and env3["actions"] == [{"action": "web_search", "parameter": "python dataclasses"}]
+
+    # Rejects unsupported_intent / info / NO_MATCH cleanly
+    for bad in ({"mode": "unsupported_intent"}, {"mode": "info", "actions": []}, {"action": "NO_MATCH"}):
+        env_bad, reason = tc._translate_local_8b_output(bad)
+        assert env_bad is None and reason.startswith("local_8b_")
+
