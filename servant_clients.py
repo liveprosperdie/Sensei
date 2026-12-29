@@ -40,10 +40,39 @@ FAILURE POLICY — two different failures, two different answers
 
 import os
 import json
+import threading
 from urllib.parse import urlparse
 import time
 
 import requests
+
+_lora_lock = threading.Lock()
+_active_local_lora: dict[str, int] = {}
+
+
+def _select_local_lora(base_url: str, lora_index: int, timeout: float = 5.0) -> None:
+    """Explicitly activate ONLY lora_index via llama-server's POST /lora-adapters.
+
+    Prevents multiple adapters from remaining stacked at scale=1.0 simultaneously
+    (observed on live WinGet llama-server build even with --lora-init-without-apply).
+    """
+    server_root = base_url.rstrip("/")
+    if server_root.endswith("/v1"):
+        server_root = server_root[:-3]
+    with _lora_lock:
+        if _active_local_lora.get(server_root) == lora_index:
+            return
+        payload = [
+            {"id": 0, "scale": 1.0 if lora_index == 0 else 0.0},
+            {"id": 1, "scale": 1.0 if lora_index == 1 else 0.0},
+            {"id": 2, "scale": 1.0 if lora_index == 2 else 0.0},
+        ]
+        try:
+            r = requests.post(f"{server_root}/lora-adapters", json=payload, timeout=timeout)
+            if r.status_code == 200:
+                _active_local_lora[server_root] = lora_index
+        except Exception:
+            pass
 
 
 class ServantJSONError(RuntimeError):
@@ -196,11 +225,12 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
     }
     if json_mode:
         body["response_format"] = {"type": "json_object"}
+        body["temperature"] = 0.0
 
-    # Per-request LoRA selection for the local multi-LoRA server.
-    # --lora-init-without-apply means no adapter is applied by default;
-    # each request must specify which one via the "lora" field.
+    # Explicit LoRA selection for the local multi-LoRA server:
+    # set inactive adapters to scale=0.0 so they never stay stacked at 1.0.
     if tier.is_local and tier.lora_index >= 0:
+        _select_local_lora(tier.base_url, tier.lora_index)
         body["lora"] = [{"id": tier.lora_index, "scale": 1.0}]
 
     url = f"{tier.base_url}/chat/completions"
