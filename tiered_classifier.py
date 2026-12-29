@@ -1214,6 +1214,7 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
     t = utterance.lower().strip()
     t = re.sub(r"^(?:akira|sensei)[\s,:]+", "", t).strip()
     t = re.sub(r"[.?!]+$", "", t).strip()
+    orig_t = re.sub(r"^(?:akira|sensei)[\s,:]+", "", utterance, flags=re.IGNORECASE).strip().rstrip(".?!")
 
     # 0. Active reading follow-up (chunked read / details)
     try:
@@ -1328,6 +1329,15 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
             "response": "I can't close all apps at once for safety. Tell me which specific app you want to close.",
             "end_session": False,
         }
+    # Specific app close (English & Hinglish: "close brave", "chrome band kar do", "notepad band karo")
+    cls_en = re.match(r"^close\s+([a-zA-Z0-9_\-]+)$", t)
+    if cls_en and cls_en.group(1) not in ("window", "tab", "this", "that", "all", "everything", "it"):
+        app_c = cls_en.group(1)
+        return {"mode": "command", "action": "close_application", "parameter": app_c, "actions": [{"action": "close_application", "parameter": app_c}], "response": f"Closing {app_c}.", "confirmation_required": False, "end_session": False}
+    cls_hi = re.match(r"^([a-zA-Z0-9_\-]+)\s+(?:band\s+karo|band\s+kar\s*do|band\s+kardo|close\s+karo|close\s+kar\s*do)$", t)
+    if cls_hi and cls_hi.group(1) not in ("sab", "saare", "all", "window", "tab", "pc", "computer", "laptop"):
+        app_c = cls_hi.group(1)
+        return {"mode": "command", "action": "close_application", "parameter": app_c, "actions": [{"action": "close_application", "parameter": app_c}], "response": f"Closing {app_c}.", "confirmation_required": False, "end_session": False}
     if t in ("minimize", "minimize window", "minimize this window"):
         return {"mode": "command", "action": "minimize_window", "parameter": "", "actions": [{"action": "minimize_window", "parameter": ""}], "response": "Minimizing window.", "confirmation_required": False, "end_session": False}
     if t in ("maximize", "maximize window", "maximize this window"):
@@ -1378,6 +1388,14 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
             or re.match(r"^put\s+(?:the\s+|my\s+)?(?:pc|computer|laptop)\s+(?:to\s+sleep|in(?:to)?\s+sleep(?:\s+mode)?)$", t)
             or re.match(r"^(?:pc|computer|laptop)\s+(?:ko\s+)?sleep(?:\s+(?:mode|kar\s*do|kardo|karo))?$", t)):
         return {"mode": "command", "action": "sleep_pc", "parameter": "", "actions": [{"action": "sleep_pc", "parameter": ""}], "response": "Putting your PC to sleep.", "confirmation_required": False, "end_session": False}
+    if (re.match(r"^(?:restart|reboot)\s+(?:the\s+|my\s+)?(?:pc|computer|laptop|system)$", t)
+            or re.match(r"^(?:pc|computer|laptop)\s+(?:ko\s+)?(?:restart|reboot)(?:\s+(?:kar\s*do|kardo|karo))?$", t)):
+        return {"mode": "command", "action": "restart_pc", "parameter": "", "actions": [{"action": "restart_pc", "parameter": ""}], "response": "Restarting your PC.", "confirmation_required": False, "end_session": False}
+    # Non-destructive delete handoff for a specific filename (e.g. "delete notes.txt")
+    del_m = re.match(r"^delete\s+([a-zA-Z0-9_.\-\\/:]+)$", orig_t, re.IGNORECASE)
+    if del_m and del_m.group(1).lower() not in ("that", "this", "it", "all", "everything", "them"):
+        target_f = del_m.group(1).strip()
+        return {"mode": "command", "action": "delete_files", "parameter": target_f, "actions": [{"action": "delete_files", "parameter": target_f}], "response": f"Locating {target_f} in File Explorer.", "confirmation_required": False, "end_session": False}
     if t in ("what time is it", "what's the time", "current time", "tell me the time"):
         import datetime as dt
         now_str = dt.datetime.now().strftime("%I:%M %p")

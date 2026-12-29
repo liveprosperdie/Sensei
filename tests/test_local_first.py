@@ -146,3 +146,51 @@ def test_translate_local_8b_output_handles_both_adapter_shapes():
         env_bad, reason = tc._translate_local_8b_output(bad)
         assert env_bad is None and reason.startswith("local_8b_")
 
+
+def test_lora_isolation_only_one_adapter_active_at_scale_1():
+    """Verify guard (0), api (1), and mech (2) are never stacked: inactive LoRAs are set to scale 0.0."""
+    import servant_clients
+
+    servant_clients._active_local_lora.clear()
+    posted = []
+
+    def fake_post(url, json=None, timeout=5.0):
+        posted.append((url, json))
+        m = MagicMock()
+        m.status_code = 200
+        return m
+
+    with patch.object(servant_clients.requests, "post", side_effect=fake_post):
+        for expected_id in (0, 1, 2):
+            servant_clients._select_local_lora("http://127.0.0.1:8081/v1", expected_id)
+            url, payload = posted[-1]
+            assert url == "http://127.0.0.1:8081/lora-adapters"
+            scales = {item["id"]: item["scale"] for item in payload}
+            assert scales[expected_id] == 1.0
+            for other_id in (0, 1, 2):
+                if other_id != expected_id:
+                    assert scales[other_id] == 0.0
+
+
+def test_rules_restart_delete_handoff_hinglish_close_and_offline_fallback(monkeypatch):
+    # Rules hit in <1ms without local 8B or Groq
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("rules must match")), \
+         patch.object(tc, "_call_groq_router", side_effect=AssertionError("rules must match")):
+        assert tc.classify_and_synthesize("restart my computer")["action"] == "restart_pc"
+        assert tc.classify_and_synthesize("delete notes.txt")["action"] == "delete_files"
+        assert tc.classify_and_synthesize("chrome band kar do")["action"] == "close_application"
+        assert tc.classify_and_synthesize("close brave")["action"] == "close_application"
+        assert tc.classify_and_synthesize("close all apps")["mode"] == "conversation"
+
+    # Without llama-server running, Akira still works via rules + Groq
+    with patch.object(local_server, "is_ready", return_value=False), \
+         patch.object(tc, "_call_groq_router", return_value={
+             "mode": "command",
+             "actions": [{"action": "web_search", "parameter": "python 3.13"}],
+             "response": "Searching.",
+         }) as mock_groq:
+        env = tc.classify_and_synthesize("search python 3.13 on google")
+        assert env["action"] == "web_search"
+        mock_groq.assert_called_once()
+
+
