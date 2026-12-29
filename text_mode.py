@@ -275,6 +275,12 @@ def main():
     print(" Type your command and press Enter (or 'quit' to exit).\n")
 
     try:
+        import local_server
+        local_server.start_background()
+    except Exception as _l8b_err:
+        print(f" [local_8b] status=failed ({_l8b_err})")
+
+    try:
         import load_mode
         lm = load_mode.summary()
         print(f" [LoadMode] {lm['mode'].upper()} (override={lm['override']}) | voice={lm['voice_engine']} | indexing={lm['indexing']} | 8B={lm['local_8b']}")

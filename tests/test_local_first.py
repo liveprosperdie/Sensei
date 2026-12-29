@@ -1,0 +1,121 @@
+"""Unit tests for local-first branch (local_server, local-8B routing + fallback, YouTube play/Nth video)."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock, patch
+
+import executor
+import local_server
+import tiered_classifier as tc
+
+
+def test_local_server_build_command_uses_ngl_20_and_loras():
+    cmd, err = local_server.build_command(port=8081, ngl=20)
+    assert err is None and cmd is not None
+    assert "-ngl" in cmd and cmd[cmd.index("-ngl") + 1] == "20"
+    assert "--port" in cmd and cmd[cmd.index("--port") + 1] == "8081"
+    assert "--lora-init-without-apply" in cmd
+
+
+def test_local_server_lifecycle_loading_ready_stop():
+    fake_proc = MagicMock()
+    fake_proc.pid = 42424
+    fake_proc.poll.return_value = None
+
+    probes = iter([False, True])  # initial check: not running; watcher check: ready
+
+    with patch.object(local_server, "_probe_health", side_effect=lambda **kw: next(probes, True)), \
+         patch.object(local_server, "build_command", return_value=(["llama-server", "-ngl", "20"], None)), \
+         patch.object(local_server.subprocess, "Popen", return_value=fake_proc):
+        st = local_server.start_background(ready_timeout=5.0)
+        assert st["state"] in ("loading", "ready")
+        assert local_server.wait_until_ready(timeout=5.0) is True
+        assert local_server.status()["state"] == "ready"
+
+        local_server.stop()
+        fake_proc.terminate.assert_called_once()
+        assert local_server.status()["state"] == "stopped"
+
+
+def test_local_first_routing_uses_local_8b_and_falls_back_to_groq_with_log(monkeypatch, capsys):
+    monkeypatch.setenv("AKIRA_LOCAL_FIRST", "true")
+    tc.reset_routing_metrics()
+
+    # 1. Desktop command (not in regex, not Groq-only) hits local 8B first
+    with patch.object(tc, "_call_local_8b_router", return_value=(
+        {"mode": "command", "action": "click", "parameter": "Submit", "actions": [{"action": "click", "parameter": "Submit"}], "response": "Clicking Submit.", "origin_brain": "local_8b:akira_mech"},
+        "ok",
+    )) as mock_local, \
+         patch.object(tc, "_call_groq_router", side_effect=AssertionError("Groq must not be called when local 8B succeeds")):
+        env = tc.classify_and_synthesize("click the submit button")
+        assert env["action"] == "click"
+        assert env["origin_brain"] == "local_8b:akira_mech"
+        mock_local.assert_called_once()
+
+    # 2. When local 8B fails/is unsure, logs notice and falls back to Groq for command routing
+    with patch.object(tc, "_call_local_8b_router", return_value=(None, "local_8b_unsure: ambiguous")), \
+         patch.object(tc, "_call_groq_router", return_value={
+             "mode": "command",
+             "actions": [{"action": "web_search", "parameter": "latest rust release"}],
+             "response": "Searching.",
+         }) as mock_groq:
+        env2 = tc.classify_and_synthesize("search latest rust release")
+        assert env2["action"] == "web_search"
+        assert "local_8b_unsure" in env2.get("_local_fallback_reason", "")
+        mock_groq.assert_called_once()
+        assert "falling back to groq" in capsys.readouterr().out.lower()
+
+    # 3. Long writing / summaries / chat go straight to Groq (skip local 8B)
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("Groq-only task must skip local 8B")), \
+         patch.object(tc, "_call_groq_router", return_value={"mode": "conversation", "response": "Transformers use attention."}) as mock_groq:
+        env3 = tc.classify_and_synthesize("explain what is a transformer in detail")
+        assert env3["mode"] == "conversation"
+        mock_groq.assert_called_once()
+
+
+def test_youtube_nth_video_rules_and_watch_verification():
+    # Nth video rules (0 model calls)
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("rules must match")), \
+         patch.object(tc, "_call_groq_router", side_effect=AssertionError("rules must match")):
+        for phrase, expected_n in [
+            ("first video", 1),
+            ("play the second video", 2),
+            ("click 3rd video", 3),
+            ("pehla video chalao", 1),
+            ("doosra video chalao", 2),
+        ]:
+            env = tc.classify_and_synthesize(phrase)
+            assert env["action"] == "youtube_control"
+            assert env["parameter"] == f"play nth video {expected_n}"
+
+    # youtube_control says "Playing" ONLY when a /watch URL actually opens
+    fake_browser = MagicMock()
+    fake_browser.window_handles = ["h1"]
+    fake_browser.current_window_handle = "h1"
+    fake_browser.current_url = "https://www.youtube.com/results?search_query=lofi"
+    fake_browser.execute_script.return_value = [
+        {"href": "https://www.youtube.com/watch?v=abc123", "title": "Lofi Chill"},
+        {"href": "https://www.youtube.com/watch?v=def456", "title": "Lofi Study"},
+    ]
+
+    # Case A: watch page DOES open
+    def _nav_watch(url):
+        fake_browser.current_url = url
+
+    fake_browser.get.side_effect = _nav_watch
+    with patch.object(executor, "get_browser", return_value=fake_browser), \
+         patch.object(executor, "WebDriverWait") as mock_wait:
+        mock_wait.return_value.until.return_value = True
+        msg1 = executor.youtube_control("play nth video 2")
+        assert msg1.startswith("Playing 'Lofi Study'")
+        assert fake_browser.current_url == "https://www.youtube.com/watch?v=def456"
+
+    # Case B: watch page does NOT open (stays on /results) -> must NOT say "Playing"
+    fake_browser.current_url = "https://www.youtube.com/results?search_query=lofi"
+    fake_browser.get.side_effect = lambda url: None  # URL never changes to /watch
+    with patch.object(executor, "get_browser", return_value=fake_browser), \
+         patch.object(executor, "WebDriverWait") as mock_wait:
+        mock_wait.return_value.until.return_value = True
+        msg2 = executor.youtube_control("play lofi")
+        assert not msg2.startswith("Playing")
+        assert "watch page" in msg2.lower()

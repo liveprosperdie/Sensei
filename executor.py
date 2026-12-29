@@ -1237,12 +1237,13 @@ def youtube_control(parameter: str) -> str:
 
     target_handle = tab_override or getattr(browser, "_youtube_target_tab", None) or _last_youtube_tab_handle
 
-    is_open_or_play = ((param.startswith("play ") and param not in ("play", "playing", "play video"))
+    is_nth_video = bool(re.match(r"^play\s+nth\s+video\s+\d+$", param))
+    is_open_or_play = ((param.startswith("play ") and param not in ("play", "playing", "play video") and not is_nth_video)
                        or param.startswith("search ")
                        or param.startswith("search and play ")
                        or param.startswith("search and pick "))
 
-    if not is_open_or_play:
+    if not is_open_or_play and not is_nth_video:
         # Follow-up actions (like, subscribe, pause, etc.) MUST target the exact same tab/window handle
         if target_handle:
             if target_handle not in browser.window_handles:
@@ -1279,7 +1280,63 @@ def youtube_control(parameter: str) -> str:
     except Exception:
         pass
 
-    # ── Group 0: Direct Video Search & Auto-Play ───────────────────────────
+    # ── Helper: collect REAL non-ad, non-Short /watch?v= video results ─────
+    def _find_real_youtube_videos():
+        return browser.execute_script("""
+            const out = [];
+            const seen = new Set();
+            const renderers = document.querySelectorAll('ytd-video-renderer, ytd-rich-item-renderer');
+            for (const r of renderers) {
+                if (r.closest('ytd-ad-slot-renderer, ytd-promoted-sparkles-web-renderer, ytd-in-feed-ad-layout-renderer, ytd-reel-shelf-renderer, ytd-reel-item-renderer, ytd-shorts')) {
+                    continue;
+                }
+                if (r.querySelector('ytd-badge-supported-renderer[aria-label*="Sponsored"], ad-badge-view-model, ytd-ad-slot-renderer')) {
+                    continue;
+                }
+                const a = r.querySelector('a#video-title[href], a#video-title-link[href]');
+                if (!a) continue;
+                const href = a.href || a.getAttribute('href') || '';
+                if (!href.includes('/watch?v=') || href.includes('/shorts/') || href.includes('googleadservices')) {
+                    continue;
+                }
+                if (seen.has(href)) continue;
+                seen.add(href);
+                const title = (a.getAttribute('title') || a.textContent || '').trim();
+                out.push({href: href, title: title});
+                if (out.length >= 15) break;
+            }
+            return out;
+        """) or []
+
+    def _open_watch_url(href: str, label: str) -> str:
+        browser.get(href)
+        try:
+            WebDriverWait(browser, 6).until(lambda d: "/watch" in (d.current_url or ""))
+        except Exception:
+            pass
+        _last_youtube_tab_handle = browser.current_window_handle
+        browser._youtube_target_tab = _last_youtube_tab_handle
+        if "/watch" in (browser.current_url or ""):
+            return f"Playing '{label}' on YouTube."
+        return f"Tried to open '{label}' on YouTube, but a watch page did not open."
+
+    # ── Group 0a: Play Nth Real Video Result (by rules: "first/second video") ──
+    if is_nth_video:
+        n = int(param.split()[-1])
+        if "youtube.com" not in (browser.current_url or ""):
+            return "Open YouTube search results first so I can pick that video."
+        try:
+            videos = _find_real_youtube_videos()
+        except Exception:
+            videos = []
+        if not videos:
+            return "I couldn't find any real video results on this YouTube page."
+        if n < 1 or n > len(videos):
+            return f"I only see {len(videos)} real video result{'s' if len(videos) != 1 else ''} on this page."
+        pick = videos[n - 1]
+        return _open_watch_url(pick["href"], pick.get("title") or f"video #{n}")
+
+    # ── Group 0: Direct Video Search & Auto-Play (skip ads & Shorts, verify /watch) ──
     if is_open_or_play:
         query_str = re.sub(r"^(?:play|search(?:\s+and\s+(?:play|pick))?)\s+", "", param).strip()
         query = urllib.parse.quote(query_str)
@@ -1287,15 +1344,19 @@ def youtube_control(parameter: str) -> str:
         browser.get(url)
         _last_youtube_tab_handle = browser.current_window_handle
         browser._youtube_target_tab = _last_youtube_tab_handle
-        try:
-            WebDriverWait(browser, 6).until(EC.element_to_be_clickable((By.CSS_SELECTOR, "ytd-video-renderer a#video-title, a#video-title")))
-            first_video = browser.find_element(By.CSS_SELECTOR, "ytd-video-renderer a#video-title, a#video-title")
-            first_video.click()
-            _last_youtube_tab_handle = browser.current_window_handle
-            browser._youtube_target_tab = _last_youtube_tab_handle
-            return f"Playing '{query_str}' on YouTube."
-        except Exception:
+        if param.startswith("search ") and not param.startswith("search and play"):
             return f"Opened YouTube search results for '{query_str}'."
+        try:
+            WebDriverWait(browser, 6).until(
+                EC.presence_of_element_located((By.CSS_SELECTOR, "ytd-video-renderer a#video-title"))
+            )
+            videos = _find_real_youtube_videos()
+            if videos:
+                first_real = videos[0]
+                return _open_watch_url(first_real["href"], first_real.get("title") or query_str)
+            return f"Opened YouTube search results for '{query_str}', but found no non-ad regular video to play."
+        except Exception:
+            return f"Opened YouTube search results for '{query_str}', but couldn't open a watch page."
 
     if "youtube.com" not in (browser.current_url or ""):
         return "Target tab lost."

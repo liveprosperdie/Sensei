@@ -1018,6 +1018,8 @@ _LAST_ROUTER_TELEMETRY: dict[str, Any] = {}
 _ROUTING_METRICS: dict[str, int] = {
     "total_turns": 0,
     "phase_1_regex_hits": 0,
+    "phase_2_local_8b_hits": 0,
+    "phase_2_local_fallbacks": 0,
     "phase_2_groq_calls": 0,
     "phase_2_failovers_429": 0,
 }
@@ -1030,21 +1032,28 @@ def reset_routing_metrics() -> None:
     """Reset the routing telemetry metrics counter."""
     _ROUTING_METRICS["total_turns"] = 0
     _ROUTING_METRICS["phase_1_regex_hits"] = 0
+    _ROUTING_METRICS["phase_2_local_8b_hits"] = 0
+    _ROUTING_METRICS["phase_2_local_fallbacks"] = 0
     _ROUTING_METRICS["phase_2_groq_calls"] = 0
     _ROUTING_METRICS["phase_2_failovers_429"] = 0
 
 
 def get_routing_metrics() -> dict[str, Any]:
-    """Return live counts and percentage ratio of Phase 1 regex vs Phase 2 Groq calls."""
+    """Return live counts and percentage ratio of Phase 1 regex vs local 8B vs Groq calls."""
     total = _ROUTING_METRICS["total_turns"]
     p1 = _ROUTING_METRICS["phase_1_regex_hits"]
+    loc = _ROUTING_METRICS["phase_2_local_8b_hits"]
     p2 = _ROUTING_METRICS["phase_2_groq_calls"]
     p1_pct = round((p1 / total * 100), 1) if total > 0 else 0.0
+    loc_pct = round((loc / total * 100), 1) if total > 0 else 0.0
     p2_pct = round((p2 / total * 100), 1) if total > 0 else 0.0
     return {
         "total_turns": total,
         "phase_1_regex_hits": p1,
         "phase_1_regex_pct": f"{p1_pct}%",
+        "phase_2_local_8b_hits": loc,
+        "phase_2_local_8b_pct": f"{loc_pct}%",
+        "phase_2_local_fallbacks": _ROUTING_METRICS["phase_2_local_fallbacks"],
         "phase_2_groq_calls": p2,
         "phase_2_groq_pct": f"{p2_pct}%",
         "regex_hit_ratio_pct": p1_pct,
@@ -1264,7 +1273,37 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
     if t in ("previous", "previous track", "previous song", "last song", "go back a track"):
         return {"mode": "command", "action": "spotify_control", "parameter": "previous", "actions": [{"action": "spotify_control", "parameter": "previous"}], "response": "Going back to previous track.", "confirmation_required": False, "end_session": False}
 
-    # 2b. YouTube Play / Search (English & Hinglish — strictly anchored, space-separated param)
+    # 2b. YouTube Nth video (by rules — "first video", "second video", "play 2nd video", "pehla video")
+    _ORD_MAP = {
+        "first": 1, "1st": 1, "1": 1, "pehla": 1, "pehli": 1,
+        "second": 2, "2nd": 2, "2": 2, "doosra": 2, "dusra": 2, "doosri": 2, "dusri": 2,
+        "third": 3, "3rd": 3, "3": 3, "teesra": 3, "tisra": 3, "teesri": 3,
+        "fourth": 4, "4th": 4, "4": 4, "chautha": 4,
+        "fifth": 5, "5th": 5, "5": 5, "panchwa": 5,
+        "sixth": 6, "6th": 6, "6": 6,
+        "seventh": 7, "7th": 7, "7": 7,
+        "eighth": 8, "8th": 8, "8": 8,
+        "ninth": 9, "9th": 9, "9": 9,
+        "tenth": 10, "10th": 10, "10": 10,
+    }
+    _ord_keys = "|".join(sorted(_ORD_MAP.keys(), key=len, reverse=True))
+    yt_nth = re.match(
+        rf"^(?:(?:play|open|click|watch|select)\s+)?(?:the\s+)?({_ord_keys})\s+(?:youtube\s+)?(?:video|result)(?:\s+(?:chalao|chala\s*do|kholo|play\s+karo|on\s+youtube))?$",
+        t,
+    )
+    if yt_nth:
+        n = _ORD_MAP[yt_nth.group(1)]
+        return {
+            "mode": "command",
+            "action": "youtube_control",
+            "parameter": f"play nth video {n}",
+            "actions": [{"action": "youtube_control", "parameter": f"play nth video {n}"}],
+            "response": f"Opening video #{n} on YouTube.",
+            "confirmation_required": False,
+            "end_session": False,
+        }
+
+    # 2c. YouTube Play / Search (English & Hinglish — strictly anchored, space-separated param)
     yt_en_play = re.match(r"^(?:play|watch)\s+(.+?)\s+on\s+youtube$", t)
     if yt_en_play and yt_en_play.group(1).strip():
         q = yt_en_play.group(1).strip()
@@ -1781,15 +1820,143 @@ def _validate_groq_envelope(parsed: dict[str, Any]) -> dict[str, Any]:
     return result_env
 
 
+_LOCAL_MECH_HINTS = (
+    "click", "press", "tap", "button", "scroll", "tab", "window",
+    "minimize", "maximize", "volume", "mute", "unmute", "screenshot",
+    "pause", "resume", "next", "previous", "skip",
+)
+
+_GROQ_ONLY_PATTERNS = re.compile(
+    r"\b(?:summarize|summarise|summary|gist\s+of|tldr|tl;dr|"
+    r"explain|what\s+is|what\s+are|why\s+is|why\s+do|how\s+does|who\s+are\s+you|"
+    r"compare|pros\s+and\s+cons|tradeoffs?|more\s+detailed|in\s+detail|elaborate|"
+    r"write\s+(?:a|an|me)?\s*(?:essay|article|report|letter|email|story|poem|detailed|long|two\s+page)|"
+    r"draft\s+(?:a|an)?\s*(?:report|essay|doc|document|proposal)|"
+    r"mausam|weather|joke|story|advice)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_use_groq_directly(utterance: str) -> bool:
+    """True when the request is long writing, summaries, chat, or complex planning."""
+    t = (utterance or "").strip()
+    if not t:
+        return True
+    if _GROQ_ONLY_PATTERNS.search(t):
+        return True
+    is_doc, _, _, _ = _detect_doc_generation(t)
+    if is_doc:
+        return True
+    # Complex multi-step planning (3+ sub-tasks) goes to Groq
+    if estimate_command_fan_out(t) >= 3:
+        return True
+    return False
+
+
+def _pick_local_adapter(utterance: str):
+    """Choose SERVANT_MECH (akira_mech) for click/mechanical commands, SERVANT_GEN (akira_api) for API/general."""
+    import servant_clients
+    low = (utterance or "").lower()
+    if any(re.search(rf"\b{re.escape(w)}\b", low) for w in _LOCAL_MECH_HINTS):
+        return servant_clients.SERVANT_MECH, "akira_mech"
+    return servant_clients.SERVANT_GEN, "akira_api"
+
+
+def _build_local_8b_router_prompt() -> str:
+    """Compact JSON-only routing prompt sized for Llama-3 8B (-c 2048)."""
+    return (
+        "You are Akira's local Windows desktop command router. "
+        "Output ONLY one valid JSON object with no markdown or extra text.\n"
+        "For commands: {\"mode\":\"command\",\"actions\":[{\"action\":\"<name>\",\"parameter\":\"<param>\"}],\"response\":\"<short ack>\"}\n"
+        "If unsure or conversational: {\"escalate\":true,\"reason\":\"unsure\"}\n"
+        "Allowed actions & parameter formats:\n"
+        "- open_application: <app name> (e.g. brave, spotify, notepad, calculator)\n"
+        "- close_application: <app name> (NEVER 'all')\n"
+        "- adjust_volume: +10 | -10 | mute | unmute | <0-100>\n"
+        "- youtube_control: play <query> | search <query> | pause | resume | next | play nth video <N>\n"
+        "- spotify_control: play|<query> | pause | resume | next | previous\n"
+        "- web_search: <query>\n"
+        "- site_search: <site>|<query>\n"
+        "- open_url: <https://...>\n"
+        "- click: <visible button/link text>\n"
+        "- scroll: up | down | top | bottom\n"
+        "- new_tab: \"\" | close_tab: \"\" | list_tabs: \"\" | switch_tab: <name>\n"
+        "- open_folder: <folder> | open_file: <path> | search_file: <query> | delete_files: <name>\n"
+        "- write_clipboard: <text> | read_clipboard: \"\"\n"
+        "- screenshot: \"\" | performance_stats: \"\" | lock_pc: \"\" | sleep_pc: \"\" | restart_pc: \"\" | shutdown_pc: \"\"\n"
+        "- minimize_window: \"\" | maximize_window: \"\" | switch_window: <app>\n"
+    )
+
+
+def _call_local_8b_router(utterance: str, delta_context: str | None = None, timeout: float = 15.0) -> tuple[dict[str, Any] | None, str]:
+    """Route one command through local Llama-3 8B (akira_api or akira_mech) on :8081.
+
+    Returns (parsed_or_None, reason). Never sends page text or file contents.
+    """
+    try:
+        import local_server
+        if not local_server.is_ready():
+            return None, f"local_8b_{local_server.status().get('state', 'offline')}"
+    except Exception:
+        pass
+
+    import servant_clients
+    tier, adapter_name = _pick_local_adapter(utterance)
+    safe_delta = _sanitize_delta_context(delta_context)
+    user_content = f"{safe_delta}\n\nUser utterance: {utterance.strip()}" if safe_delta else utterance.strip()
+
+    t0 = time.perf_counter()
+    try:
+        raw = servant_clients.call_openai_compatible(
+            tier,
+            system=_build_local_8b_router_prompt(),
+            user=user_content,
+            max_tokens=220,
+            json_mode=True,
+            timeout=timeout,
+            label=f"local_8b/{adapter_name}",
+        )
+    except Exception as e:
+        return None, f"local_8b_error: {type(e).__name__}"
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
+    import llm_json
+    parsed, info = llm_json.parse(raw)
+    if not isinstance(parsed, dict) or info.get("truncated"):
+        return None, "local_8b_unparseable_json"
+
+    _LAST_ROUTER_TELEMETRY.clear()
+    _LAST_ROUTER_TELEMETRY.update({
+        "model": f"local-8b:{adapter_name}",
+        "param_class": "8B-LoRA",
+        "endpoint": f"{tier.base_url}/chat/completions",
+        "delta_context_sent": safe_delta or None,
+        "user_content_sent": user_content,
+        "groq_latency_ms": elapsed_ms,
+        "raw_reply": raw,
+        "is_escalation": False,
+    })
+
+    if parsed.get("escalate"):
+        return None, f"local_8b_unsure: {parsed.get('reason', 'escalate')}"
+    if parsed.get("mode") != "command":
+        return None, "local_8b_non_command"
+
+    validated = _validate_groq_envelope(parsed)
+    if validated.get("escalate"):
+        return None, f"local_8b_invalid: {validated.get('reason', 'validation_failed')}"
+
+    validated["origin_brain"] = f"local_8b:{adapter_name}"
+    return validated, "ok"
+
+
 def classify_and_synthesize(utterance: str, delta_context: str | None = None) -> dict[str, Any]:
-    """Single direct routing and envelope synthesis function with safe compound-gated fast-path.
-    
-    1. Phase 1 (Local Regex Fast-Path):
-       - If utterance is single-intent and non-compound (no 'and', 'then', commas, multiple verbs),
-         matches atomic commands in <1ms with 0 Groq tokens.
-    2. Phase 2 (Groq Direct Router):
-       - Compound, chained, or ambiguous requests bypass regex completely to synthesize
-         full multi-action envelopes via Groq (>=27B).
+    """Local-first routing:
+      1. Phase 0: Local memory fast-path (private, 0 cloud calls)
+      2. Phase 1: Local regex rules (atomic commands, <1ms)
+      3. Phase 2a: Local 8B (akira_api / akira_mech on :8081) for desktop commands
+         (skipped for long writing, summaries, chat, and complex planning -> Groq)
+      4. Phase 2b: Groq router (for Groq-only tasks OR logged fallback when local 8B fails/is unsure)
     """
     _ROUTING_METRICS["total_turns"] += 1
     cleaned = (utterance or "").strip()
@@ -1841,13 +2008,29 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
             })
             return _validate_groq_envelope(fast_env)
 
-    # Phase 2: Groq Direct Router
+    # Phase 2a: Local 8B (api/mech adapters) for desktop commands (when enabled and not Groq-only)
+    local_first_on = os.environ.get("AKIRA_LOCAL_FIRST", "true").strip().lower() not in ("0", "false", "no", "off")
+    local_fallback_reason: str | None = None
+    if local_first_on and not _should_use_groq_directly(cleaned):
+        local_env, local_reason = _call_local_8b_router(cleaned, delta_context=delta_context)
+        if local_env is not None:
+            _ROUTING_METRICS["phase_2_local_8b_hits"] += 1
+            return local_env
+        local_fallback_reason = local_reason
+        _ROUTING_METRICS["phase_2_local_fallbacks"] += 1
+        logger.warning("[local_8b] Local routing unavailable/unsure (%s) — falling back to Groq for command routing", local_reason)
+        print(f"[local_8b] Local model failed/unsure ({local_reason}) — falling back to Groq for command routing.")
+
+    # Phase 2b: Groq Direct Router (long writing, summaries, chat, complex planning, or logged local fallback)
     _ROUTING_METRICS["phase_2_groq_calls"] += 1
     groq_reply = _call_groq_router(cleaned, delta_context=delta_context)
     if not groq_reply:
         return {"escalate": True, "reason": "groq_router_empty_reply"}
 
-    return _validate_groq_envelope(groq_reply)
+    validated = _validate_groq_envelope(groq_reply)
+    if local_fallback_reason and isinstance(validated, dict) and not validated.get("escalate"):
+        validated["_local_fallback_reason"] = local_fallback_reason
+    return validated
 
 
 def escalate_to_free_brain(utterance: str, delta_context: str | None = None, reason: str | None = None) -> dict[str, Any]:

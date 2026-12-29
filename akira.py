@@ -2075,6 +2075,11 @@ def _process_command(text: str, inject_context: bool = False) -> bool:
 if __name__ == "__main__":
     _init_avatar()
     try:
+        import local_server
+        local_server.start_background()
+    except Exception as _l8b_err:
+        print(f"[local_8b] status=failed ({_l8b_err})")
+    try:
         startup_info = startup_voice(calibrate_duration_s=4.0, download_oww_models=True, start_vad_thread=True)
         print("[TTS] Waiting for Kokoro warmup before listening...")
         claude_handler.wait_for_kokoro_warmup(timeout=60.0)
