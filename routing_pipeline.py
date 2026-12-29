@@ -17,8 +17,10 @@ honest error instead of letting a chat model hallucinate that an action ran.
 
 from __future__ import annotations
 
+import config
 from collections import deque
 import os
+import re
 import threading
 from typing import Any, Callable
 
@@ -69,6 +71,78 @@ def record_turn(
     with _turns_lock:
         buf = _recent_turns.setdefault(sid, deque(maxlen=_MAX_RECENT_TURNS))
         buf.append({"user": u, "assistant": a, "actions": act_str})
+
+
+_URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
+_WIN_PATH_RE = re.compile(r"[a-zA-Z]:\\[^\s\"'<>|]+")
+_UNC_PATH_RE = re.compile(r"\\\\[^\s\"'<>|]+")
+_UNTRUSTED_BLOCK_RE = re.compile(
+    r"<untrusted_external_context>.*?</untrusted_external_context>",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _scrub_spoken_for_cloud(text: str) -> str:
+    """Strip any forbidden metadata (untrusted blocks, URLs, file paths, PC state tags)
+    so only plain spoken text can ever leave the PC."""
+    if not text:
+        return ""
+    s = _UNTRUSTED_BLOCK_RE.sub("", text)
+    s = _URL_RE.sub("[link]", s)
+    s = _UNC_PATH_RE.sub("[path]", s)
+    s = _WIN_PATH_RE.sub("[path]", s)
+    kept: list[str] = []
+    for ln in s.splitlines():
+        st = ln.strip()
+        if not st:
+            continue
+        if st.startswith(("[PC STATE]", "[CONTEXT DELTA]", "[LAST ASSISTANT RESPONSE]", "Actions:", "[ACTION RESULT]")):
+            continue
+        kept.append(st)
+    return " ".join(kept).strip()
+
+
+def build_cloud_user_content(
+    utterance: str,
+    session_id: str | None = None,
+    *,
+    transcript_only: bool | None = None,
+) -> str:
+    """Single builder for EVERY cloud payload (Groq or user's own key) for routing & chat.
+
+    May contain ONLY:
+      - the user's current spoken utterance
+      - recent turns as plain spoken text and Akira's spoken replies (unless TRANSCRIPT_ONLY=1)
+
+    NEVER contains: action names/params, PC state, window/tab titles, URLs,
+    file names/paths from actions, file contents, page text, or clipboard.
+    """
+    clean_utt = _scrub_spoken_for_cloud((utterance or "").strip())
+    use_transcript_only = (
+        bool(transcript_only)
+        if transcript_only is not None
+        else config.get_bool("TRANSCRIPT_ONLY", config.TRANSCRIPT_ONLY)
+    )
+    if use_transcript_only or not session_id:
+        return clean_utt
+
+    with _turns_lock:
+        buf = list(_recent_turns.get(session_id, ()))
+    if not buf:
+        return clean_utt
+
+    lines = ["[RECENT TURNS]"]
+    for t in buf:
+        u = _scrub_spoken_for_cloud(t.get("user", ""))
+        a = _scrub_spoken_for_cloud(t.get("assistant", ""))
+        # Deliberately omit t["actions"] — no action names or params leave the PC.
+        if u and u != "[redacted private turn]":
+            lines.append(f"User: {u}")
+        if a and a != "[redacted private reply]":
+            lines.append(f"Akira: {a}")
+    if len(lines) == 1:
+        return clean_utt
+    return "\n".join(lines) + f"\n\nUser: {clean_utt}"
 
 
 def format_recent_turns(session_id: str | None) -> str:
@@ -199,7 +273,9 @@ def route_utterance(
         try:
             import tiered_classifier
 
-            envelope = tiered_classifier.classify_and_synthesize(utter, delta_context=combined_context)
+            envelope = tiered_classifier.classify_and_synthesize(
+                utter, delta_context=combined_context, session_id=session_id
+            )
             if envelope and not envelope.get("escalate"):
                 print(f"[tiered_routing] Synthesized envelope: mode={envelope.get('mode')} "
                       f"action={envelope.get('action')}")
@@ -232,7 +308,7 @@ def route_utterance(
 
             print(f"[tiered_routing] Escalated to Free API Brain (trigger={trigger})")
             free_envelope = tiered_classifier.escalate_to_free_brain(
-                utter, delta_context=combined_context, reason=trigger)
+                utter, delta_context=combined_context, reason=trigger, session_id=session_id)
             if free_envelope and isinstance(free_envelope, dict):
                 free_envelope.setdefault("origin_brain", "free")
                 return free_envelope

@@ -2088,28 +2088,8 @@ def ask_akira(text: str, skip_context: bool = False, session_id: str | None = No
     except Exception:
         pass
 
-    if skip_context:
-        full_text = text
-    else:
-        # inject generalized PC context safely (no raw window titles, page titles, or URLs)
-        try:
-            from executor import get_pc_context
-            import session_context_cache
-            ctx = get_pc_context()
-            fg = session_context_cache.generalize_app_name(ctx.get("foreground_app")) or "unknown"
-            apps = session_context_cache.get_generalized_applications(ctx.get("open_windows") or [])
-            apps_str = ", ".join(apps[:4]) or "none"
-            raw_url = ctx.get("current_url") or ""
-            if raw_url and raw_url not in ("about:blank", "chrome://newtab/", ""):
-                page_service = session_context_cache.generalize_tab_title_and_url(
-                    ctx.get("current_page_title"), raw_url
-                ) or "Browser"
-                context_str = f"[PC STATE] Focused app: {fg} | Page: {page_service} | Windows: {apps_str}\n\n"
-            else:
-                context_str = f"[PC STATE] Focused app: {fg} | Windows: {apps_str}\n\n"
-            full_text = context_str + text
-        except Exception:
-            full_text = text
+    import routing_pipeline as _rp
+    full_text = _rp.build_cloud_user_content(text, session_id=session_id)
 
     with _history_lock:
         conversation_history.append({"role": "user", "content": full_text})

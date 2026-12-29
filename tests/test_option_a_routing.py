@@ -137,8 +137,8 @@ class TestOptionAGroqRouterPayloadAndExclusions(unittest.TestCase):
         messages = call_args.kwargs["messages"]
         user_msg = messages[1]["content"]
 
-        # Confirm delta_context and utterance are present
-        self.assertIn("[DELTA ACTIVE WINDOW]", user_msg)
+        # Confirm utterance is present and window/PC delta context is excluded
+        self.assertNotIn("[DELTA ACTIVE WINDOW]", user_msg)
         self.assertIn(utterance, user_msg)
 
         # Confirm unauthorized context sources are NOT present

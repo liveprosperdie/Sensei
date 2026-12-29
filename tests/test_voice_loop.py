@@ -382,7 +382,7 @@ def test_youtube_play_close_all_confirmations_no_hallucination_and_recent_turns(
     assert "9999" not in block
 
     captured_delta = []
-    def fake_groq(utter, delta_context=None, timeout=12.0):
+    def fake_groq(utter, delta_context=None, timeout=12.0, session_id=None):
         captured_delta.append(delta_context or "")
         return {"mode": "conversation", "response": "Here is more detail on Docker."}
 

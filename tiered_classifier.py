@@ -1519,12 +1519,14 @@ def _is_reasoning_model(model_name: str) -> bool:
     return any(tok in m for tok in ("gpt-oss", "qwen", "deepseek", "o1", "o3"))
 
 
-def _call_groq_router(utterance: str, delta_context: str | None = None, timeout: float = 12.0) -> dict[str, Any] | None:
+def _call_groq_router(utterance: str, delta_context: str | None = None, timeout: float = 12.0, session_id: str | None = None) -> dict[str, Any] | None:
     """Send ONE Groq call to synthesize the action envelope directly.
 
-    EXPLICIT CONTEXT BOUNDS:
-    - Receives ONLY raw utterance, sanitized [PC STATE] delta, and sanitized [RECENT TURNS].
-    - NEVER receives core_profile.md, private memory/file/clipboard contents, or raw dumps.
+    EXPLICIT PRIVACY BOUND:
+    - Cloud payload is built ONLY via routing_pipeline.build_cloud_user_content()
+      (current spoken utterance + plain spoken recent turns unless TRANSCRIPT_ONLY=1).
+    - NEVER sends action names/params, [PC STATE], window/tab titles, URLs, file paths,
+      file contents, page text, or clipboard.
     """
     groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY_2") or "").strip()
     if not groq_key:
@@ -1533,10 +1535,8 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
 
     model = os.environ.get("GROQ_ROUTER_MODEL", os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"))
 
-    user_content = utterance.strip()
-    safe_delta = _sanitize_delta_context(delta_context)
-    if safe_delta:
-        user_content = f"{safe_delta}\n\nUser utterance: {user_content}"
+    import routing_pipeline as _rp
+    user_content = _rp.build_cloud_user_content(utterance, session_id=session_id)
 
     messages = [
         {"role": "system", "content": _build_router_system_prompt()},
@@ -2093,7 +2093,7 @@ def _call_local_8b_router(utterance: str, delta_context: str | None = None, time
     return validated, "ok"
 
 
-def classify_and_synthesize(utterance: str, delta_context: str | None = None) -> dict[str, Any]:
+def classify_and_synthesize(utterance: str, delta_context: str | None = None, session_id: str | None = None) -> dict[str, Any]:
     """Local-first routing:
       1. Phase 0: Local memory fast-path (private, 0 cloud calls)
       2. Phase 1: Local regex rules (atomic commands, <1ms)
@@ -2166,7 +2166,10 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
 
     # Phase 2b: Groq Direct Router (long writing, summaries, chat, complex planning, or logged local fallback)
     _ROUTING_METRICS["phase_2_groq_calls"] += 1
-    groq_reply = _call_groq_router(cleaned, delta_context=delta_context)
+    if session_id is not None:
+        groq_reply = _call_groq_router(cleaned, delta_context=delta_context, session_id=session_id)
+    else:
+        groq_reply = _call_groq_router(cleaned, delta_context=delta_context)
     if not groq_reply:
         return {"escalate": True, "reason": "groq_router_empty_reply"}
 
@@ -2176,7 +2179,7 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
     return validated
 
 
-def escalate_to_free_brain(utterance: str, delta_context: str | None = None, reason: str | None = None) -> dict[str, Any]:
+def escalate_to_free_brain(utterance: str, delta_context: str | None = None, reason: str | None = None, session_id: str | None = None) -> dict[str, Any]:
     """Handles deep reasoning or escalated requests strictly using Groq's >= 27B free models.
     
     Ensures 100% free operation with $0 Anthropic costs when Claude escalation occurs.
@@ -2206,10 +2209,8 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
         "Respond STRICTLY in JSON format with keys: "
         '{"mode": "conversation", "response": "<natural spoken voice reply>", "end_session": false}.'
     )
-    user_prompt = utterance.strip()
-    safe_delta = _sanitize_delta_context(delta_context)
-    if safe_delta:
-        user_prompt = f"{safe_delta}\n\nUser request: {user_prompt}"
+    import routing_pipeline as _rp
+    user_prompt = _rp.build_cloud_user_content(utterance, session_id=session_id)
 
     messages = [
         {"role": "system", "content": sys_prompt},
