@@ -372,7 +372,8 @@ def test_youtube_play_close_all_confirmations_no_hallucination_and_recent_turns(
         cleaned = tc._enforce_no_action_hallucinations(bad)
         assert "didn't run any action" in cleaned.lower()
 
-    # 6. Recent turns shared across voice and text (and private turns redacted)
+    # 6. Recent turns stored locally (private turns redacted), and follow-ups ask to
+    #    say it in full instead of sending history to the cloud.
     routing_pipeline.clear_recent_turns("shared_sess")
     routing_pipeline.record_turn("shared_sess", "explain docker", "Docker packages apps in containers.")
     routing_pipeline.record_turn("shared_sess", "remember my pin is 9999", "Saved.", private=True)
@@ -381,15 +382,17 @@ def test_youtube_play_close_all_confirmations_no_hallucination_and_recent_turns(
     assert "Docker packages apps in containers." in block
     assert "9999" not in block
 
-    captured_delta = []
+    captured_calls = []
     def fake_groq(utter, delta_context=None, timeout=12.0, session_id=None):
-        captured_delta.append(delta_context or "")
+        captured_calls.append((utter, delta_context))
         return {"mode": "conversation", "response": "Here is more detail on Docker."}
 
     with patch("tiered_classifier._call_groq_router", side_effect=fake_groq):
-        routing_pipeline.route_utterance("more detailed", session_id="shared_sess")
-    assert captured_delta and "[RECENT TURNS]" in captured_delta[0]
-    assert "explain docker" in captured_delta[0]
+        env = routing_pipeline.route_utterance("more detailed", session_id="shared_sess")
+    assert not captured_calls, "History-dependent follow-up must not send history to Groq"
+    assert env["mode"] == "conversation"
+    assert env.get("_followup_needs_full_request") is True
+    assert "in full" in env["response"].lower()
 
 
 def test_shared_dangerous_actions_union_between_voice_and_text():

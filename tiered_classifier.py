@@ -1524,7 +1524,7 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
 
     EXPLICIT PRIVACY BOUND:
     - Cloud payload is built ONLY via routing_pipeline.build_cloud_user_content()
-      (current spoken utterance + plain spoken recent turns unless TRANSCRIPT_ONLY=1).
+      (permanently utterance-only; no recent turns, PC state, URLs, paths, or clipboard).
     - NEVER sends action names/params, [PC STATE], window/tab titles, URLs, file paths,
       file contents, page text, or clipboard.
     """

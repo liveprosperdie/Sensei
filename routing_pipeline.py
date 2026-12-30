@@ -102,47 +102,43 @@ def _scrub_spoken_for_cloud(text: str) -> str:
     return " ".join(kept).strip()
 
 
+_HISTORY_FOLLOWUP_RE = re.compile(
+    r"^(?:"
+    r"(?:more\s+detail(?:ed|s)?|go\s+deeper|tell\s+me\s+more|elaborate(?:\s+on\s+(?:that|it|this))?|"
+    r"explain\s+(?:more|further|that|it|this)|continue|keep\s+going|"
+    r"(?:make\s+it\s+)?(?:shorter|simpler|longer|brief(?:er)?)|in\s+simpler\s+words|"
+    r"try\s+again|repeat\s+(?:that|it)|say\s+(?:that|it)\s+again|do\s+that\s+again|"
+    r"not\s+this(?:\s+one)?|not\s+that(?:\s+one)?|wrong\s+one|(?:the\s+)?other\s+one|"
+    r"(?:the\s+)?next\s+one|another\s+one|skip\s+this(?:\s+one)?|change\s+it|"
+    r"what\s+did\s+(?:we|i|you)\s+(?:just\s+)?(?:do|say|open|play)|"
+    r"aur\s+detail\s+mein|aur\s+batao|ye\s+(?:wala\s+)?nahi|dusra\s+wala|agla\s+wala|dobara(?:\s+batao)?)"
+    r")[\s.?!]*$",
+    re.IGNORECASE,
+)
+
+
+def is_history_dependent_followup(utterance: str) -> bool:
+    """True when an utterance relies on prior turns that we never send to the cloud."""
+    cleaned = (utterance or "").strip()
+    if not cleaned:
+        return False
+    return bool(_HISTORY_FOLLOWUP_RE.match(cleaned))
+
+
 def build_cloud_user_content(
     utterance: str,
     session_id: str | None = None,
-    *,
-    transcript_only: bool | None = None,
 ) -> str:
     """Single builder for EVERY cloud payload (Groq or user's own key) for routing & chat.
 
-    May contain ONLY:
-      - the user's current spoken utterance
-      - recent turns as plain spoken text and Akira's spoken replies (unless TRANSCRIPT_ONLY=1)
+    Permanently utterance-only: returns ONLY the user's current spoken utterance
+    (scrubbed of any injected paths, URLs, PC state, or untrusted blocks).
 
-    NEVER contains: action names/params, PC state, window/tab titles, URLs,
-    file names/paths from actions, file contents, page text, or clipboard.
+    NEVER contains: recent turns, action names/params, PC state, window/tab titles,
+    URLs, file names/paths, file contents, page text, or clipboard.
     """
-    clean_utt = _scrub_spoken_for_cloud((utterance or "").strip())
-    use_transcript_only = (
-        bool(transcript_only)
-        if transcript_only is not None
-        else config.get_bool("TRANSCRIPT_ONLY", config.TRANSCRIPT_ONLY)
-    )
-    if use_transcript_only or not session_id:
-        return clean_utt
-
-    with _turns_lock:
-        buf = list(_recent_turns.get(session_id, ()))
-    if not buf:
-        return clean_utt
-
-    lines = ["[RECENT TURNS]"]
-    for t in buf:
-        u = _scrub_spoken_for_cloud(t.get("user", ""))
-        a = _scrub_spoken_for_cloud(t.get("assistant", ""))
-        # Deliberately omit t["actions"] — no action names or params leave the PC.
-        if u and u != "[redacted private turn]":
-            lines.append(f"User: {u}")
-        if a and a != "[redacted private reply]":
-            lines.append(f"Akira: {a}")
-    if len(lines) == 1:
-        return clean_utt
-    return "\n".join(lines) + f"\n\nUser: {clean_utt}"
+    _ = session_id  # intentionally unused — history never leaves the PC
+    return _scrub_spoken_for_cloud((utterance or "").strip())
 
 
 def format_recent_turns(session_id: str | None) -> str:
@@ -262,6 +258,17 @@ def route_utterance(
     """
     utter = raw_text or text
     routing_mode = (os.environ.get("AKIRA_ROUTING_MODE") or "tiered").strip().lower()
+
+    # Follow-ups that depend on prior turns ("more detailed", "not this one", etc.)
+    # cannot be resolved without sending history to the cloud (until local rewrite exists).
+    # Ask the user to say it in full instead of ever leaking history to the cloud.
+    if is_history_dependent_followup(utter):
+        return {
+            "mode": "conversation",
+            "response": "I don't send past turns to the cloud, so please say what you want in full.",
+            "end_session": False,
+            "_followup_needs_full_request": True,
+        }
 
     recent_block = format_recent_turns(session_id)
     if recent_block and delta_context:

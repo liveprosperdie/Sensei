@@ -67,4 +67,3 @@ GITHUB_APP_SLUG: str = get_str("GITHUB_APP_SLUG", "")
 # ── Feature Flags / Memory ────────────────────────────────────────────────────
 AKIRA_ENABLE_OBSIDIAN: bool = get_bool("AKIRA_ENABLE_OBSIDIAN", False)
 AKIRA_PROCEDURAL_MEMORY_MODE: str = get_str("AKIRA_PROCEDURAL_MEMORY_MODE", "shadow")
-TRANSCRIPT_ONLY: bool = get_bool("TRANSCRIPT_ONLY", False)

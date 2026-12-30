@@ -58,18 +58,18 @@ def _seed_sensitive_session(sid: str) -> None:
     import routing_pipeline
 
     routing_pipeline.clear_recent_turns(sid)
-    # 1. After a file action
+    # 1. After a file action (with file path & file contents)
     routing_pipeline.record_turn(
         sid,
         "open my report",
-        r"Opened C:\Users\shrey\Documents\secret_budget_2026.pdf",
+        r"Opened C:\Users\shrey\Documents\secret_budget_2026.pdf — CONFIDENTIAL_FILE_BODY_42",
         actions=["open_file|C:\\Users\\shrey\\Documents\\secret_budget_2026.pdf"],
     )
-    # 2. After a browser action
+    # 2. After a browser action (with URL, tab title & page text)
     routing_pipeline.record_turn(
         sid,
         "open my bank",
-        "Opened https://bank.example.com/private/account?token=999",
+        "Opened https://bank.example.com/private/account?token=999 | PRIVATE_PAGE_TEXT_99",
         actions=["open_url|https://bank.example.com/private/account?token=999"],
     )
     # 3. After a clipboard read
@@ -81,41 +81,57 @@ def _seed_sensitive_session(sid: str) -> None:
     )
 
 
-def test_cloud_payload_builder_blocks_forbidden_items_after_file_browser_clipboard():
+_FORBIDDEN_CLOUD_TOKENS = (
+    # Recent turns
+    "[RECENT TURNS]",
+    "open my report",
+    "open my bank",
+    "read clipboard",
+    # Action names & params
+    "open_file",
+    "open_url",
+    "read_clipboard",
+    "Actions:",
+    # PC state & window/tab titles
+    "[PC STATE]",
+    "Focused app:",
+    "Secret Tab Title",
+    "SecretApp",
+    "SecretWindow",
+    # URLs & file paths / names
+    "secret_budget_2026.pdf",
+    "passwords.txt",
+    "C:\\Users\\shrey",
+    "https://bank.example.com",
+    "https://internal.corp",
+    "token=999",
+    # File contents, page text, clipboard
+    "CONFIDENTIAL_FILE_BODY_42",
+    "PRIVATE_PAGE_TEXT_99",
+    "CLIPBOARD_SECRET_XYZ_777",
+    "<untrusted_external_context>",
+)
+
+
+def test_cloud_payload_builder_is_permanently_utterance_only():
+    import config
     import routing_pipeline
+
+    assert not hasattr(config, "TRANSCRIPT_ONLY")
 
     sid = "test-cloud-scrub-session"
     _seed_sensitive_session(sid)
     try:
-        payload = routing_pipeline.build_cloud_user_content("what did we just do", session_id=sid)
+        payload = routing_pipeline.build_cloud_user_content("set a timer for five minutes", session_id=sid)
     finally:
         routing_pipeline.clear_recent_turns(sid)
 
-    # Plain spoken text is preserved
-    assert "open my report" in payload
-    assert "open my bank" in payload
-    assert "what did we just do" in payload
-
-    # Forbidden items must NEVER appear
-    for forbidden in (
-        "open_file",
-        "open_url",
-        "read_clipboard",
-        "secret_budget_2026.pdf",
-        "C:\\Users\\shrey",
-        "https://bank.example.com",
-        "token=999",
-        "CLIPBOARD_SECRET_XYZ_777",
-        "<untrusted_external_context>",
-        "[PC STATE]",
-        "Focused app:",
-        "Actions:",
-    ):
+    assert payload == "set a timer for five minutes"
+    for forbidden in _FORBIDDEN_CLOUD_TOKENS:
         assert forbidden not in payload, f"Forbidden item leaked into cloud payload: {forbidden!r}"
 
 
-def test_all_cloud_call_sites_use_clean_payload_builder(monkeypatch):
-    import config
+def test_all_cloud_call_sites_send_only_current_utterance(monkeypatch):
     import claude_handler
     import routing_pipeline
 
@@ -140,22 +156,24 @@ def test_all_cloud_call_sites_use_clean_payload_builder(monkeypatch):
                     return type("_R", (), {"choices": [_FakeChoice()]})()
 
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test_dummy_key")
-    monkeypatch.setattr(config, "TRANSCRIPT_ONLY", False)
 
     try:
         with patch("groq.Groq", return_value=_FakeGroqClient()):
             tc._call_groq_router(
-                "tell me more",
-                delta_context="[PC STATE] Focused app: Brave - Secret Tab Title | URL: https://internal.corp/secret",
+                "explain docker containers",
+                delta_context=(
+                    "[RECENT TURNS]\nUser: open my report\n"
+                    "[PC STATE] Focused app: Brave - Secret Tab Title | URL: https://internal.corp/secret\n"
+                    "CONFIDENTIAL_FILE_BODY_42 PRIVATE_PAGE_TEXT_99 CLIPBOARD_SECRET_XYZ_777"
+                ),
                 session_id=sid,
             )
             tc.escalate_to_free_brain(
-                "explain that",
+                "explain kubernetes pods",
                 delta_context="[PC STATE] Focused app: Notepad - passwords.txt",
                 session_id=sid,
             )
 
-        # Also check claude_handler.ask_akira builds its outgoing user message via build_cloud_user_content
         claude_captured: list[str] = []
 
         def _fake_routing_call(messages, *args, **kwargs):
@@ -170,43 +188,26 @@ def test_all_cloud_call_sites_use_clean_payload_builder(monkeypatch):
     finally:
         routing_pipeline.clear_recent_turns(sid)
 
-    assert len(captured_payloads) >= 2
-    assert len(claude_captured) == 1
+    assert captured_payloads == ["explain docker containers", "explain kubernetes pods"]
+    assert claude_captured == ["explain quantum entanglement simply"]
     for p in captured_payloads + claude_captured:
-        for forbidden in (
-            "open_file",
-            "open_url",
-            "read_clipboard",
-            "secret_budget_2026.pdf",
-            "https://bank.example.com",
-            "https://internal.corp",
-            "CLIPBOARD_SECRET_XYZ_777",
-            "[PC STATE]",
-            "Secret Tab Title",
-            "passwords.txt",
-            "SecretApp",
-            "SecretWindow",
-        ):
+        for forbidden in _FORBIDDEN_CLOUD_TOKENS:
             assert forbidden not in p, f"Forbidden item leaked in cloud call site: {forbidden!r}"
 
 
-def test_transcript_only_drops_recent_turns(monkeypatch):
-    import config
+def test_history_dependent_followups_ask_to_say_in_full_without_cloud_call():
     import routing_pipeline
 
-    sid = "test-transcript-only-session"
+    sid = "test-followup-session"
     routing_pipeline.clear_recent_turns(sid)
-    routing_pipeline.record_turn(sid, "play lofi beats", "Playing lofi.", actions=["youtube_play|lofi beats"])
+    routing_pipeline.record_turn(sid, "play lofi beats", "Playing lofi.", actions=["youtube_control|play lofi beats"])
     try:
-        monkeypatch.setattr(config, "TRANSCRIPT_ONLY", False)
-        with_history = routing_pipeline.build_cloud_user_content("turn it up", session_id=sid)
-        assert "play lofi beats" in with_history
-        assert "turn it up" in with_history
-
-        monkeypatch.setattr(config, "TRANSCRIPT_ONLY", True)
-        transcript_only = routing_pipeline.build_cloud_user_content("turn it up", session_id=sid)
-        assert transcript_only == "turn it up"
-        assert "play lofi beats" not in transcript_only
-        assert "Playing lofi" not in transcript_only
+        with patch("tiered_classifier._call_groq_router", side_effect=AssertionError("cloud must not be called")), \
+             patch("tiered_classifier.escalate_to_free_brain", side_effect=AssertionError("cloud must not be called")):
+            for phrase in ("more detailed", "not this one", "tell me more", "the other one", "aur detail mein", "ye nahi"):
+                env = routing_pipeline.route_utterance(phrase, session_id=sid)
+                assert env["mode"] == "conversation"
+                assert env.get("_followup_needs_full_request") is True
+                assert "in full" in env["response"].lower()
     finally:
         routing_pipeline.clear_recent_turns(sid)
