@@ -1,0 +1,29 @@
+{
+  "base_model_gguf": "Llama-3-8B-Instruct.Q4_K_M.gguf",
+  "base_model_hf": "meta-llama/Meta-Llama-3-8B-Instruct",
+  "actions_total": 98,
+  "actions_covered": 98,
+  "train_count": 441,
+  "train_lang": {
+    "en": 355,
+    "hinglish": 86,
+    "en_pct": 80.5,
+    "hinglish_pct": 19.5
+  },
+  "val_count": 49,
+  "val_lang": {
+    "en": 37,
+    "hinglish": 12,
+    "en_pct": 75.5,
+    "hinglish_pct": 24.5
+  },
+  "test_count": 50,
+  "test_lang": {
+    "en": 40,
+    "hinglish": 10,
+    "en_pct": 80.0,
+    "hinglish_pct": 20.0
+  },
+  "dropped_near_copies": 0,
+  "pii_scan": "clean"
+}
