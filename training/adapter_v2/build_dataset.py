@@ -42,10 +42,9 @@ ALIAS_TO_CANONICAL: dict[str, str] = {
     "fill_input": "fill",
     "file_search": "search_file",
     "folder_search": "search_file",
-    "type_text": "write_clipboard",
-    "insert_text": "write_clipboard",
+    "insert_text": "type_text",
     "write_text": "write_clipboard",
-    "organize_files": "organize_folder",
+    "organize_files": "move_files",
 }
 
 CONFUSING_ACTIONS = frozenset({
@@ -536,6 +535,11 @@ CANONICAL_SPECS: dict[str, list[tuple[str, str, str, str, str]]] = {
         ("enable", "wifi connection", "wifi chalu kar do", "on", "Turning Wi-Fi on."),
         ("disable", "wireless internet", "wifi off kar do", "off", "Turning Wi-Fi off."),
     ],
+    "type_text": [
+        ("type", "the phrase on my way", "ye type karo on my way", "on my way", "Copied, press Ctrl+V"),
+        ("insert", "the text see you at five", "text insert karo see you at five", "see you at five", "Copied, press Ctrl+V"),
+        ("type", "meeting starts in ten minutes", "meeting starts in ten minutes type karo", "meeting starts in ten minutes", "Copied, press Ctrl+V"),
+    ],
     "vscode_control": [
         ("open", "terminal in vscode", "vscode mein terminal kholo", "terminal", "Opening VS Code terminal."),
         ("save", "the active file in vscode", "vscode mein file save karo", "save", "Saving in VS Code."),
@@ -550,7 +554,7 @@ CANONICAL_SPECS: dict[str, list[tuple[str, str, str, str, str]]] = {
     "write_clipboard": [
         ("copy", "meeting link ready to clipboard", "clipboard pe meeting link ready copy karo", "meeting link ready", "Copied to clipboard."),
         ("put", "call me at six on the clipboard", "call me at six clipboard mein copy karo", "call me at six", "Copied to clipboard."),
-        ("insert", "the text see you at five", "text copy karo see you at five", "see you at five", "Copied, press Ctrl+V."),
+        ("copy", "the address 42 pine street to clipboard", "42 pine street clipboard pe copy karo", "42 pine street", "Copied to clipboard."),
     ],
     "write_file": [
         ("write", "hello team into memo.txt", "memo.txt mein hello team likh do", "memo.txt|hello team", "Writing file."),
