@@ -1,21 +1,26 @@
 {
   "base_model_gguf": "Llama-3-8B-Instruct.Q4_K_M.gguf",
   "base_model_hf": "meta-llama/Meta-Llama-3-8B-Instruct",
+  "system_prompt_source": "tiered_classifier._build_local_8b_router_prompt()",
+  "system_prompt_chars": 1193,
   "actions_total": 98,
   "actions_covered": 98,
-  "train_count": 441,
+  "min_per_action": 30,
+  "max_per_action": 40,
+  "avg_per_action": 32.2,
+  "train_count": 2844,
   "train_lang": {
-    "en": 355,
-    "hinglish": 86,
-    "en_pct": 80.5,
-    "hinglish_pct": 19.5
+    "en": 2258,
+    "hinglish": 586,
+    "en_pct": 79.4,
+    "hinglish_pct": 20.6
   },
-  "val_count": 49,
+  "val_count": 315,
   "val_lang": {
-    "en": 37,
-    "hinglish": 12,
-    "en_pct": 75.5,
-    "hinglish_pct": 24.5
+    "en": 270,
+    "hinglish": 45,
+    "en_pct": 85.7,
+    "hinglish_pct": 14.3
   },
   "test_count": 50,
   "test_lang": {
@@ -24,6 +29,6 @@
     "en_pct": 80.0,
     "hinglish_pct": 20.0
   },
-  "dropped_near_copies": 0,
+  "dropped_near_copies": 1,
   "pii_scan": "clean"
 }
