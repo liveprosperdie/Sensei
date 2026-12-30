@@ -1909,9 +1909,12 @@ def _route_groq(messages: list[dict], system_prompt: str, schema: dict):
     groq_client = Groq(api_key=api_key)
     model = os.environ.get("GROQ_MODEL") or os.environ.get("GROQ_HEAD_MODEL") or "qwen/qwen3.6-27b"
     sys_content = system_prompt if isinstance(system_prompt, str) else "\n\n".join(str(b.get("text", b)) if isinstance(b, dict) else str(b) for b in system_prompt)
-    turns = [{"role": "system", "content": f"{sys_content}\n\nYou must output JSON ONLY matching the required routing schema."}]
-    for m in messages:
-        turns.append({"role": m["role"], "content": m["content"]})
+    import routing_pipeline as _rp
+    clean_utt = _rp.build_cloud_user_content(_rp.extract_last_user_utterance(messages))
+    turns = [
+        {"role": "system", "content": f"{sys_content}\n\nYou must output JSON ONLY matching the required routing schema."},
+        {"role": "user", "content": clean_utt},
+    ]
 
     try:
         resp = egress.groq_chat_create(
@@ -1989,11 +1992,8 @@ def _routing_call(messages: list[dict], date_block: str, session_id: str | None 
 
     import egress
     import gateway_client
-    try:
-        import gemini_head
-        safe_messages = gemini_head._sanitize_messages_pc_state(messages)
-    except Exception:
-        safe_messages = messages
+    import routing_pipeline as _rp
+    safe_messages = [{"role": "user", "content": _rp.build_cloud_user_content(_rp.extract_last_user_utterance(messages))}]
 
     if not gateway_client.is_dev_direct_keys():
         try:

@@ -2093,14 +2093,137 @@ def _call_local_8b_router(utterance: str, delta_context: str | None = None, time
     return validated, "ok"
 
 
-def classify_and_synthesize(utterance: str, delta_context: str | None = None, session_id: str | None = None) -> dict[str, Any]:
-    """Local-first routing:
-      1. Phase 0: Local memory fast-path (private, 0 cloud calls)
-      2. Phase 1: Local regex rules (atomic commands, <1ms)
-      3. Phase 2a: Local 8B (akira_api / akira_mech on :8081) for desktop commands
-         (skipped for long writing, summaries, chat, and complex planning -> Groq)
-      4. Phase 2b: Groq router (for Groq-only tasks OR logged fallback when local 8B fails/is unsure)
+_VALID_CLOUD_ROUTES = frozenset({"command", "chat", "heavy"})
+
+_CLOUD_ROUTE_DECIDER_PROMPT = (
+    "You are a strict route classifier for a Windows desktop assistant.\n"
+    "Classify the user's utterance (English or Hinglish) into one of three routes:\n"
+    '- "command": any desktop, app, file, browser, media, volume, settings, email, calendar, GitHub, or PC action '
+    '(including phrasing that sounds like chat/a question but asks to do something on the PC, e.g. "it is too loud", '
+    '"can you open brave", "mera browser khol do", "open notes and play lofi").\n'
+    '- "chat": short general conversation, factual Q&A, greetings, or quick explanations needing NO PC action.\n'
+    '- "heavy": long-form writing, essays, deep summaries, complex planning, or multi-paragraph generation.\n'
+    "Rewrite the intent as a clean English sentence in command_text.\n"
+    'Output ONLY valid JSON with EXACTLY these two keys and NO other keys: '
+    '{"route": "command|chat|heavy", "command_text": "clean English sentence"}\n'
+    "NEVER output action names, parameters, tool calls, or extra fields."
+)
+
+
+def validate_route_decision(raw_obj: Any) -> tuple[dict[str, str] | None, str]:
+    """Strictly validate cloud route decider JSON.
+
+    Accepts ONLY {"route": "command|chat|heavy", "command_text": "<non-empty str>"}.
+    Rejects any extra fields, missing fields, unknown routes, or non-string command_text.
     """
+    if not isinstance(raw_obj, dict):
+        return None, "invalid_json_not_object"
+    keys = set(raw_obj.keys())
+    extra = keys - {"route", "command_text"}
+    if extra:
+        return None, f"extra_fields:{','.join(sorted(str(k) for k in extra))}"
+    if keys != {"route", "command_text"}:
+        return None, "missing_required_fields"
+    route = raw_obj.get("route")
+    if not isinstance(route, str) or route not in _VALID_CLOUD_ROUTES:
+        return None, f"unknown_route:{route!r}"
+    cmd_text = raw_obj.get("command_text")
+    if not isinstance(cmd_text, str) or not cmd_text.strip():
+        return None, "empty_command_text"
+    return {"route": route, "command_text": cmd_text.strip()}, "ok"
+
+
+def _log_route_trace(
+    source: str,
+    route: str,
+    elapsed_s: float,
+    *,
+    fallback: str | None = None,
+    command_text: str | None = None,
+    cloud_received: str | None = None,
+) -> dict[str, Any]:
+    trace = {
+        "source": source,
+        "route": route,
+        "seconds": round(float(elapsed_s), 4),
+    }
+    if fallback:
+        trace["fallback"] = fallback
+    if command_text:
+        trace["command_text"] = command_text
+    if cloud_received is not None:
+        trace["cloud_received"] = cloud_received
+    _LAST_ROUTER_TELEMETRY["route_trace"] = trace
+    fb_part = f" fallback={fallback}" if fallback else ""
+    logger.info("[route_trace] source=%s route=%s seconds=%.3f%s", source, route, elapsed_s, fb_part)
+    print(f"[route_trace] source={source} route={route} seconds={elapsed_s:.3f}{fb_part}")
+    return trace
+
+
+def _call_cloud_route_decider(utterance: str, timeout: float = 8.0) -> tuple[dict[str, str] | None, str, str]:
+    """Ask the cloud ONLY to decide the route (command|chat|heavy) and clean English command_text.
+
+    Sends ONLY build_cloud_user_content(utterance) + _CLOUD_ROUTE_DECIDER_PROMPT.
+    Never writes actions or parameters. Rejects extra fields or unknown routes.
+    Returns (decision_dict_or_None, reason, user_content_sent).
+    """
+    import routing_pipeline as _rp
+
+    user_content = _rp.build_cloud_user_content(utterance)
+    groq_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if not groq_key:
+        return None, "cloud_no_api_key", user_content
+
+    model = os.environ.get("GROQ_DECIDER_MODEL") or os.environ.get("GROQ_ROUTER_FALLBACK_MODEL", "llama-3.3-70b-versatile")
+    try:
+        from groq import Groq
+        import egress
+    except Exception as e:
+        return None, f"cloud_import_error:{e!r}", user_content
+
+    messages = [
+        {"role": "system", "content": _CLOUD_ROUTE_DECIDER_PROMPT},
+        {"role": "user", "content": user_content},
+    ]
+
+    try:
+        client = Groq(api_key=groq_key)
+        resp = egress.groq_chat_create(
+            client,
+            egress_label=egress.ROUTING,
+            feature="tiered_classifier._call_cloud_route_decider",
+            model=model,
+            messages=messages,
+            response_format={"type": "json_object"},
+            temperature=0.0,
+            max_tokens=160,
+            timeout=timeout,
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+    except Exception as e:
+        return None, f"cloud_down:{type(e).__name__}", user_content
+
+    try:
+        parsed = json.loads(raw)
+    except Exception:
+        return None, "invalid_json", user_content
+
+    decision, v_reason = validate_route_decision(parsed)
+    if decision is None:
+        return None, v_reason, user_content
+    return decision, "ok", user_content
+
+
+def classify_and_synthesize(utterance: str, delta_context: str | None = None, session_id: str | None = None) -> dict[str, Any]:
+    """Step-2 separated routing:
+      1. Phase 0: Local memory fast-path (private, 0 cloud calls)
+      2. Phase 1: Local regex rules (atomic commands, <1ms — skips cloud decider)
+      3. Phase 2: Cloud route decider (utterance-only -> {"route": "command|chat|heavy", "command_text": "..."})
+         - command -> local 8B api adapter (gets command_text + local context); if local down -> cloud command fallback (utterance only)
+         - chat / heavy -> existing cloud brain (utterance only)
+         - cloud down / invalid JSON -> current local 8B routing; if local also down -> cloud command fallback (utterance only)
+    """
+    t0 = time.perf_counter()
     _ROUTING_METRICS["total_turns"] += 1
     cleaned = (utterance or "").strip()
     if not cleaned:
@@ -2131,9 +2254,10 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None, se
             "groq_latency_ms": 0.05, "raw_reply": "[redacted]", "is_escalation": False,
         })
         mem_env.setdefault("_private_reply", True)
+        mem_env["_route_trace"] = _log_route_trace("rule", "memory", time.perf_counter() - t0)
         return mem_env
 
-    # Phase 1: Safe Compound-Gated Local Fast-Path (Atomic only)
+    # Phase 1: Safe Compound-Gated Local Fast-Path (Atomic only — skips cloud decider)
     if not _is_compound_utterance(cleaned):
         fast_env = _try_fast_path_regex(cleaned)
         if fast_env:
@@ -2149,22 +2273,111 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None, se
                 "raw_reply": json.dumps(fast_env),
                 "is_escalation": False,
             })
-            return _validate_groq_envelope(fast_env)
+            validated_fast = _validate_groq_envelope(fast_env)
+            if isinstance(validated_fast, dict):
+                validated_fast["_route_trace"] = _log_route_trace(
+                    "rule",
+                    "command" if validated_fast.get("mode") == "command" else "chat",
+                    time.perf_counter() - t0,
+                    command_text=cleaned,
+                )
+            return validated_fast
 
-    # Phase 2a: Local 8B (api/mech adapters) for desktop commands (when enabled and not Groq-only)
     local_first_on = os.environ.get("AKIRA_LOCAL_FIRST", "true").strip().lower() not in ("0", "false", "no", "off")
-    local_fallback_reason: str | None = None
+    decider_on = os.environ.get("AKIRA_CLOUD_ROUTE_DECIDER", "true").strip().lower() not in ("0", "false", "no", "off")
+
+    decision: dict[str, str] | None = None
+    decider_reason = "decider_disabled"
+    cloud_received: str | None = None
+    if decider_on:
+        decision, decider_reason, cloud_received = _call_cloud_route_decider(cleaned)
+
+    # Case A/B: Cloud decider returned a valid strict route decision
+    if decision is not None:
+        route = decision["route"]
+        cmd_text = decision["command_text"]
+
+        if route in ("chat", "heavy"):
+            trace = _log_route_trace(
+                "cloud_brain",
+                route,
+                time.perf_counter() - t0,
+                command_text=cmd_text,
+                cloud_received=cloud_received,
+            )
+            return {
+                "escalate": True,
+                "reason": f"cloud_route_{route}",
+                "_cloud_route": route,
+                "_command_text": cmd_text,
+                "_route_trace": trace,
+            }
+
+        # route == "command": local api adapter gets command_text (+ local context)
+        local_fallback_reason: str | None = None
+        if local_first_on:
+            local_env, local_reason = _call_local_8b_router(cmd_text, delta_context=delta_context)
+            if local_env is not None:
+                _ROUTING_METRICS["phase_2_local_8b_hits"] += 1
+                local_env["_route_trace"] = _log_route_trace(
+                    "local_8b",
+                    "command",
+                    time.perf_counter() - t0,
+                    command_text=cmd_text,
+                    cloud_received=cloud_received,
+                )
+                return local_env
+            local_fallback_reason = local_reason
+            _ROUTING_METRICS["phase_2_local_fallbacks"] += 1
+            logger.warning("[route_decider] local down/unsure (%s) -> cloud command routing (utterance only)", local_reason)
+            print(f"[route_decider] local down ({local_reason}) -> falling back to cloud command routing (utterance only).")
+
+        _ROUTING_METRICS["phase_2_groq_calls"] += 1
+        if session_id is not None:
+            groq_reply = _call_groq_router(cleaned, delta_context=delta_context, session_id=session_id)
+        else:
+            groq_reply = _call_groq_router(cleaned, delta_context=delta_context)
+        if not groq_reply:
+            return {"escalate": True, "reason": "groq_router_empty_reply"}
+        validated = _validate_groq_envelope(groq_reply)
+        if isinstance(validated, dict) and not validated.get("escalate"):
+            if local_fallback_reason:
+                validated["_local_fallback_reason"] = local_fallback_reason
+            validated["_route_trace"] = _log_route_trace(
+                "cloud_command_fallback",
+                "command",
+                time.perf_counter() - t0,
+                fallback=f"local_down:{local_fallback_reason or 'disabled'}",
+                command_text=cmd_text,
+                cloud_received=cloud_received,
+            )
+        return validated
+
+    # Case C: Cloud decider down or returned invalid JSON -> fall back to current local routing
+    if decider_on:
+        logger.warning("[route_decider] cloud down/invalid (%s) -> falling back to current local routing", decider_reason)
+        print(f"[route_decider] cloud down/invalid ({decider_reason}) -> falling back to current local routing.")
+
+    local_fallback_reason = None
     if local_first_on and not _should_use_groq_directly(cleaned):
         local_env, local_reason = _call_local_8b_router(cleaned, delta_context=delta_context)
         if local_env is not None:
             _ROUTING_METRICS["phase_2_local_8b_hits"] += 1
+            local_env["_route_trace"] = _log_route_trace(
+                "local_8b_fallback",
+                "command",
+                time.perf_counter() - t0,
+                fallback=f"cloud_{decider_reason}",
+                command_text=cleaned,
+                cloud_received=cloud_received,
+            )
             return local_env
         local_fallback_reason = local_reason
         _ROUTING_METRICS["phase_2_local_fallbacks"] += 1
         logger.warning("[local_8b] Local routing unavailable/unsure (%s) — falling back to Groq for command routing", local_reason)
         print(f"[local_8b] Local model failed/unsure ({local_reason}) — falling back to Groq for command routing.")
 
-    # Phase 2b: Groq Direct Router (long writing, summaries, chat, complex planning, or logged local fallback)
+    # Final fallback: Groq Direct Router (utterance only)
     _ROUTING_METRICS["phase_2_groq_calls"] += 1
     if session_id is not None:
         groq_reply = _call_groq_router(cleaned, delta_context=delta_context, session_id=session_id)
@@ -2174,8 +2387,17 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None, se
         return {"escalate": True, "reason": "groq_router_empty_reply"}
 
     validated = _validate_groq_envelope(groq_reply)
-    if local_fallback_reason and isinstance(validated, dict) and not validated.get("escalate"):
-        validated["_local_fallback_reason"] = local_fallback_reason
+    if isinstance(validated, dict) and not validated.get("escalate"):
+        if local_fallback_reason:
+            validated["_local_fallback_reason"] = local_fallback_reason
+        fb = f"cloud_{decider_reason}" + (f";local_{local_fallback_reason}" if local_fallback_reason else "")
+        validated["_route_trace"] = _log_route_trace(
+            "cloud_command_fallback",
+            "command" if validated.get("mode") == "command" else "chat",
+            time.perf_counter() - t0,
+            fallback=fb,
+            cloud_received=cloud_received,
+        )
     return validated
 
 

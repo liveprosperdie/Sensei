@@ -662,7 +662,15 @@ class ModelPoolManager:
                 max_chars=max_chars,
                 text_to_truncate=user_text,
             )
-            if decision.locality == "CLOUD" and decision.label != egress.ROUTING:
+            if decision.locality == "CLOUD" and decision.label == egress.ROUTING:
+                import routing_pipeline as _rp
+                clean_utt = _rp.build_cloud_user_content(_rp.extract_last_user_utterance(messages))
+                rebuilt = []
+                if system:
+                    rebuilt.append({"role": "system", "content": system})
+                rebuilt.append({"role": "user", "content": clean_utt})
+                payload["messages"] = rebuilt
+            elif decision.locality == "CLOUD" and decision.label != egress.ROUTING:
                 truncated_msgs = egress.truncate_messages(messages, decision.max_chars)
                 rebuilt = []
                 if system:

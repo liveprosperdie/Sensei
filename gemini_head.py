@@ -630,7 +630,8 @@ def _route_via_groq(groq_key: str, messages: list[dict], system_blocks: list,
     pool = model_pool.get_pool()
 
     try:
-        route_messages = _sanitize_messages_pc_state(messages)
+        import routing_pipeline as _rp
+        route_messages = [{"role": "user", "content": _rp.build_cloud_user_content(_rp.extract_last_user_utterance(messages))}]
         try:
             import prompt_dump
             prompt_dump.capture_payload("Groq Head Routing (gemini_head._route_via_groq)", groq_sys, route_messages, {"provider": "groq", "json_mode": True})
@@ -744,10 +745,12 @@ def _route_via_openrouter(openrouter_key: str, messages: list[dict], system_bloc
         elif isinstance(block, str):
             system_text += block + "\n\n"
     
-    safe_messages = _sanitize_messages_pc_state(messages)
-    or_messages = [{"role": "system", "content": system_text.strip()}]
-    for m in safe_messages:
-        or_messages.append({"role": m.get("role", "user"), "content": m.get("content", "")})
+    import routing_pipeline as _rp
+    clean_utt = _rp.build_cloud_user_content(_rp.extract_last_user_utterance(messages))
+    or_messages = [
+        {"role": "system", "content": system_text.strip()},
+        {"role": "user", "content": clean_utt},
+    ]
     
     model_name = os.environ.get("OPENROUTER_MODEL", "openrouter/auto")
     payload = {

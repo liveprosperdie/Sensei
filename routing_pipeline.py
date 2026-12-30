@@ -125,6 +125,25 @@ def is_history_dependent_followup(utterance: str) -> bool:
     return bool(_HISTORY_FOLLOWUP_RE.match(cleaned))
 
 
+def extract_last_user_utterance(messages: list[dict] | None) -> str:
+    """Return the latest user-role text from a message list, or empty string."""
+    if not messages:
+        return ""
+    for m in reversed(messages):
+        if isinstance(m, dict) and m.get("role") == "user":
+            content = m.get("content", "")
+            if isinstance(content, str):
+                return content
+            if isinstance(content, list):
+                parts = [
+                    str(b.get("text", ""))
+                    for b in content
+                    if isinstance(b, dict) and b.get("type") == "text"
+                ]
+                return " ".join(p for p in parts if p).strip()
+    return ""
+
+
 def build_cloud_user_content(
     utterance: str,
     session_id: str | None = None,
@@ -318,6 +337,8 @@ def route_utterance(
                 utter, delta_context=combined_context, reason=trigger, session_id=session_id)
             if free_envelope and isinstance(free_envelope, dict):
                 free_envelope.setdefault("origin_brain", "free")
+                if isinstance(envelope, dict) and envelope.get("_route_trace"):
+                    free_envelope.setdefault("_route_trace", envelope["_route_trace"])
                 return free_envelope
         except Exception as _tier_err:  # noqa: BLE001
             print(f"[tiered_routing] Tiered routing exception: {_tier_err!r}")

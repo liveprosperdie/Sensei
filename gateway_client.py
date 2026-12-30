@@ -170,7 +170,11 @@ def call_route(
         is_gateway=True,
         text_to_truncate=user_text,
     )
-    if decision.label != egress.ROUTING:
+    if decision.label == egress.ROUTING:
+        import routing_pipeline as _rp
+        clean_utt = _rp.build_cloud_user_content(_rp.extract_last_user_utterance(messages))
+        payload["messages"] = [{"role": "user", "content": clean_utt}]
+    else:
         payload["messages"] = egress.truncate_messages(messages, decision.max_chars)
 
     try:

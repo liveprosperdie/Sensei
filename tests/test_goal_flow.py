@@ -211,3 +211,133 @@ def test_history_dependent_followups_ask_to_say_in_full_without_cloud_call():
                 assert "in full" in env["response"].lower()
     finally:
         routing_pipeline.clear_recent_turns(sid)
+
+
+def test_validate_route_decision_strict_schema():
+    # Valid
+    for r in ("command", "chat", "heavy"):
+        dec, reason = tc.validate_route_decision({"route": r, "command_text": "Open Brave browser"})
+        assert dec == {"route": r, "command_text": "Open Brave browser"}
+        assert reason == "ok"
+
+    # Reject extra fields (e.g. actions/parameters)
+    dec, reason = tc.validate_route_decision({
+        "route": "command", "command_text": "Open Brave", "action": "open_application", "parameter": "brave"
+    })
+    assert dec is None and reason.startswith("extra_fields:")
+
+    # Reject unknown route
+    dec, reason = tc.validate_route_decision({"route": "execute_shell", "command_text": "Run rm"})
+    assert dec is None and reason.startswith("unknown_route:")
+
+    # Reject missing / empty
+    assert tc.validate_route_decision({"route": "chat"})[0] is None
+    assert tc.validate_route_decision({"route": "chat", "command_text": "   "})[0] is None
+    assert tc.validate_route_decision(["command", "open brave"])[0] is None
+
+
+def test_cloud_route_decider_flow_and_fallbacks(monkeypatch):
+    import routing_pipeline as rp
+
+    monkeypatch.setenv("AKIRA_LOCAL_FIRST", "true")
+    monkeypatch.setenv("AKIRA_CLOUD_ROUTE_DECIDER", "true")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy")
+
+    # 1. Rule match skips cloud decider completely
+    with patch("tiered_classifier._call_cloud_route_decider", side_effect=AssertionError("rules must skip cloud decider")):
+        env = tc.classify_and_synthesize("volume down")
+        assert env["mode"] == "command"
+        assert env["_route_trace"]["source"] == "rule"
+
+    # 2. command -> local 8B gets command_text + local context
+    local_seen = []
+    def fake_local(cmd, delta_context=None):
+        local_seen.append((cmd, delta_context))
+        return {"mode": "command", "action": "adjust_volume", "parameter": "down"}, "ok"
+
+    with (
+        patch("tiered_classifier._call_cloud_route_decider", return_value=({"route": "command", "command_text": "Lower the system volume"}, "ok", "it's way too loud")),
+        patch("tiered_classifier._call_local_8b_router", side_effect=fake_local),
+    ):
+        env = tc.classify_and_synthesize("it's way too loud", delta_context="[PC STATE] Spotify")
+        assert env["action"] == "adjust_volume"
+        assert env["_route_trace"]["source"] == "local_8b"
+        assert env["_route_trace"]["route"] == "command"
+        assert local_seen == [("Lower the system volume", "[PC STATE] Spotify")]
+
+    # 3. command + local down -> cloud command fallback (utterance only)
+    with (
+        patch("tiered_classifier._call_cloud_route_decider", return_value=({"route": "command", "command_text": "Lower the system volume"}, "ok", "it's way too loud")),
+        patch("tiered_classifier._call_local_8b_router", return_value=(None, "local_8b_stopped")),
+        patch("tiered_classifier._call_groq_router", return_value={"mode": "command", "action": "adjust_volume", "parameter": "down"}) as mock_groq,
+    ):
+        env = tc.classify_and_synthesize("it's way too loud", delta_context="[PC STATE] Spotify")
+        assert env["action"] == "adjust_volume"
+        assert env["_route_trace"]["source"] == "cloud_command_fallback"
+        assert "local_down" in env["_route_trace"]["fallback"]
+        mock_groq.assert_called_once()
+
+    # 4. chat / heavy -> existing cloud brain, never calls local 8B
+    with (
+        patch("tiered_classifier._call_cloud_route_decider", return_value=({"route": "heavy", "command_text": "Write an essay on quantum computing"}, "ok", "write a long essay on quantum computing")),
+        patch("tiered_classifier._call_local_8b_router", side_effect=AssertionError("heavy must not hit local 8B")),
+        patch("tiered_classifier.escalate_to_free_brain", return_value={"mode": "conversation", "response": "Quantum computing uses qubits."}) as mock_brain,
+    ):
+        env = rp.route_utterance("write a long essay on quantum computing", session_id="s_heavy")
+        assert env["mode"] == "conversation"
+        assert env["_route_trace"]["source"] == "cloud_brain"
+        assert env["_route_trace"]["route"] == "heavy"
+        mock_brain.assert_called_once()
+
+    # 5. Cloud decider down / invalid JSON -> falls back to current local 8B routing
+    with (
+        patch("tiered_classifier._call_cloud_route_decider", return_value=(None, "extra_fields:action", "open notes and play lofi")),
+        patch("tiered_classifier._call_local_8b_router", return_value=({"mode": "command", "action": "open_application", "parameter": "notepad"}, "ok")),
+    ):
+        env = tc.classify_and_synthesize("open notes and play lofi", delta_context="[PC STATE] Desktop")
+        assert env["_route_trace"]["source"] == "local_8b_fallback"
+        assert "cloud_extra_fields:action" in env["_route_trace"]["fallback"]
+
+
+def test_other_routing_paths_enforce_utterance_only(monkeypatch):
+    import claude_handler
+    import gemini_head
+    import gateway_client
+
+    multi_turn = [
+        {"role": "user", "content": "open C:\\Users\\shrey\\secret.pdf"},
+        {"role": "assistant", "content": "Opened secret.pdf"},
+        {"role": "user", "content": "explain how DNS works"},
+    ]
+
+    # claude_handler._route_groq
+    captured = []
+    class _FakeResp:
+        choices = [type("_C", (), {"message": type("_M", (), {"content": '{"mode":"conversation","response":"DNS maps names."}'})(), "finish_reason": "stop"})()]
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_dummy")
+    with patch("egress.groq_chat_create", side_effect=lambda client, **kw: (captured.append(kw["messages"]), _FakeResp())[1]):
+        claude_handler._route_groq(multi_turn, "sys", {})
+    assert len(captured) == 1
+    user_msgs = [m["content"] for m in captured[0] if m["role"] == "user"]
+    assert user_msgs == ["explain how DNS works"]
+
+    # gateway_client.call_route (ROUTING)
+    gw_captured = []
+    class _GwResp:
+        status_code = 200
+        def json(self):
+            return {"content": [{"text": '{"mode":"conversation","response":"Ok."}'}]}
+    with patch("requests.post", side_effect=lambda url, **kw: (gw_captured.append(kw["json"]["messages"]), _GwResp())[1]):
+        gateway_client.call_route(messages=multi_turn, egress_label="ROUTING")
+    assert gw_captured == [[{"role": "user", "content": "explain how DNS works"}]]
+
+    # gemini_head._route_via_openrouter
+    or_captured = []
+    class _OrResp:
+        status_code = 200
+        def json(self):
+            return {"choices": [{"message": {"content": '{"mode":"conversation","response":"Ok."}'}}]}
+    with patch("requests.post", side_effect=lambda url, **kw: (or_captured.append(kw["json"]["messages"]), _OrResp())[1]):
+        gemini_head._route_via_openrouter("or_dummy", multi_turn, ["sys"])
+    or_users = [m["content"] for m in or_captured[0] if m["role"] == "user"]
+    assert or_users == ["explain how DNS works"]
