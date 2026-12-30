@@ -3,24 +3,26 @@
   "base_model_hf": "meta-llama/Meta-Llama-3-8B-Instruct",
   "system_prompt_source": "tiered_classifier._build_local_8b_router_prompt()",
   "system_prompt_chars": 1193,
-  "actions_total": 98,
-  "actions_covered": 98,
+  "raw_action_rules": 98,
+  "aliases_collapsed": 12,
+  "canonical_actions": 86,
   "min_per_action": 30,
   "max_per_action": 40,
-  "avg_per_action": 32.2,
-  "train_count": 2844,
+  "avg_per_action": 32.1,
+  "refusal_examples": 13,
+  "train_count": 2496,
   "train_lang": {
-    "en": 2258,
-    "hinglish": 586,
-    "en_pct": 79.4,
-    "hinglish_pct": 20.6
+    "en": 1996,
+    "hinglish": 500,
+    "en_pct": 80.0,
+    "hinglish_pct": 20.0
   },
-  "val_count": 315,
+  "val_count": 277,
   "val_lang": {
-    "en": 270,
-    "hinglish": 45,
-    "en_pct": 85.7,
-    "hinglish_pct": 14.3
+    "en": 222,
+    "hinglish": 55,
+    "en_pct": 80.1,
+    "hinglish_pct": 19.9
   },
   "test_count": 50,
   "test_lang": {
@@ -29,6 +31,8 @@
     "en_pct": 80.0,
     "hinglish_pct": 20.0
   },
+  "test_label_changes": [],
   "dropped_near_copies": 1,
+  "broken_grammar_caught": 0,
   "pii_scan": "clean"
 }
