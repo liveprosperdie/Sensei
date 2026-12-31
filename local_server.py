@@ -156,8 +156,17 @@ def start_background(
     ctx: int = DEFAULT_CTX,
     ready_timeout: float = 90.0,
 ) -> dict[str, Any]:
-    """Start llama-server in the background with -ngl 20 and monitor until ready/failed."""
+    """Start llama-server in the background with -ngl 20 (only when AKIRA_LOCAL_FIRST=true).
+
+    Disabled by default for the Groq-only release so llama-server is never started.
+    """
     global _proc, _owned, _state, _last_error, _started_at, _atexit_registered
+
+    if os.environ.get("AKIRA_LOCAL_FIRST", "false").strip().lower() not in ("1", "true", "yes", "on"):
+        with _lock:
+            _state = "disabled"
+            _last_error = "local LLM disabled (AKIRA_LOCAL_FIRST=false)"
+        return status()
 
     if _probe_health(port=port, timeout=0.8):
         with _lock:

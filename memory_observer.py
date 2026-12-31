@@ -42,9 +42,10 @@ def _observe_turn_blocking(user_text: str):
             prompt_dump.capture_payload("Memory Observer", _OBSERVER_PROMPT, user_text)
         except Exception:
             pass
-        # LOCAL ONLY. The utterance may be private, so there is no cloud fallback:
-        # if the local GUARD is down (or is not actually a local endpoint) this
-        # turn is skipped silently.
+        # LOCAL ONLY. Disabled by default when AKIRA_LOCAL_FIRST is false.
+        import os as _os
+        if _os.environ.get("AKIRA_LOCAL_FIRST", "false").strip().lower() not in ("1", "true", "yes", "on"):
+            return
         text = None
         if not servant_clients.GUARD.is_local:
             return

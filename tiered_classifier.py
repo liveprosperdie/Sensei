@@ -1345,6 +1345,42 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
         return {"mode": "command", "action": "switch_window", "parameter": app_s, "actions": [{"action": "switch_window", "parameter": app_s}], "response": f"Switching to {app_s}.", "confirmation_required": False, "end_session": False}
     if t == "click close":
         return {"mode": "command", "action": "click", "parameter": "close", "actions": [{"action": "click", "parameter": "close"}], "response": "Clicking close.", "confirmation_required": False, "end_session": False}
+
+    # 3b. End session (English & Hinglish)
+    if t in ("bye", "goodbye", "good bye", "end session", "stop listening", "that's all", "thats all", "exit akira", "quit akira", "alvida", "bas itna hi"):
+        return {"mode": "conversation", "response": "Goodbye!", "end_session": True}
+
+    # 3c. Wi-Fi on/off (English & Hinglish)
+    wifi_m = re.match(r"^(?:turn\s+)?(?:wi-?fi)\s+(on|off|chalu\s+karo|chalu\s+kar\s*do|band\s+karo|band\s+kar\s*do)$", t) or re.match(r"^(?:turn|switch)\s+(on|off)\s+(?:the\s+)?wi-?fi$", t)
+    if wifi_m:
+        raw_w = wifi_m.group(1)
+        state = "off" if ("off" in raw_w or "band" in raw_w) else "on"
+        return {"mode": "command", "action": "toggle_wifi", "parameter": state, "actions": [{"action": "toggle_wifi", "parameter": state}], "response": f"Turning Wi-Fi {state}.", "confirmation_required": False, "end_session": False}
+
+    # 3d. New tab (including "new tab in chrome/brave/edge")
+    if re.match(r"^(?:open\s+(?:a\s+)?)?new\s+tab(?:\s+in\s+[a-zA-Z0-9_\-]+)?$", t) or t in ("naya tab kholo", "naya tab khol do"):
+        return {"mode": "command", "action": "new_tab", "parameter": "", "actions": [{"action": "new_tab", "parameter": ""}], "response": "Opening a new tab.", "confirmation_required": False, "end_session": False}
+
+    # 3e. Known websites ("open youtube", "open amazon", etc. -> open_url, not open_application)
+    _KNOWN_SITES = {
+        "youtube": "https://www.youtube.com",
+        "amazon": "https://www.amazon.com",
+        "flipkart": "https://www.flipkart.com",
+        "github": "https://github.com",
+        "gmail": "https://mail.google.com",
+        "google": "https://www.google.com",
+        "reddit": "https://www.reddit.com",
+        "wikipedia": "https://www.wikipedia.org",
+        "netflix": "https://www.netflix.com",
+        "linkedin": "https://www.linkedin.com",
+        "twitter": "https://x.com",
+        "instagram": "https://www.instagram.com",
+    }
+    site_m = re.match(r"^(?:open|go\s+to|launch)\s+([a-zA-Z0-9]+)$", t) or re.match(r"^([a-zA-Z0-9]+)\s+(?:kholo|khol\s*do)$", t)
+    if site_m and site_m.group(1) in _KNOWN_SITES:
+        site_name = site_m.group(1)
+        site_url = _KNOWN_SITES[site_name]
+        return {"mode": "command", "action": "open_url", "parameter": site_url, "actions": [{"action": "open_url", "parameter": site_url}], "response": f"Opening {site_name.capitalize()}.", "confirmation_required": False, "end_session": False}
     if t in ("minimize", "minimize window", "minimize this window"):
         return {"mode": "command", "action": "minimize_window", "parameter": "", "actions": [{"action": "minimize_window", "parameter": ""}], "response": "Minimizing window.", "confirmation_required": False, "end_session": False}
     if t in ("maximize", "maximize window", "maximize this window"):
@@ -1620,7 +1656,8 @@ def _build_compact_groq_router_prompt(utterance: str) -> str:
         'Command: {"mode":"command","actions":[{"action":"<name>","parameter":"<param>"}],"response":"<short ack>"}\n'
         'Chat/Refuse: {"mode":"conversation","response":"<short reply>","end_session":false}\n'
         "Allowed actions for this request: " + ", ".join(likely) + "\n"
-        "Rules: use exact action names above; never invent actions; never claim an action ran in conversation mode; "
+        "Rules: use exact action names above; never invent actions; never pick the closest command if unsupported "
+        "(return mode='conversation' and ask or say \"I can't do that yet\"); never claim an action ran in conversation mode; "
         "refuse 'close all apps' and drive/system deletions."
     )
 
@@ -1658,7 +1695,11 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
     groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY_2") or "").strip()
     if not groq_key:
         logger.warning("[tiered_classifier] GROQ_API_KEY unset — cannot call Groq router")
-        return {"escalate": True, "reason": "GROQ_API_KEY_unset"}
+        return {
+            "mode": "conversation",
+            "response": "Add your free Groq key to use Akira.",
+            "end_session": False,
+        }
 
     model = os.environ.get("GROQ_ROUTER_MODEL", os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b"))
 
@@ -1776,6 +1817,14 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
                 if recovered and not recovered.startswith("{") and not _ACTION_CLAIM_PATTERNS.search(recovered):
                     logger.info("[tiered_classifier] Rescued conversational reply from Groq failed_generation: %s", recovered[:60])
                     return {"mode": "conversation", "response": recovered, "end_session": False}
+        if "rate_limit" in err_str.lower() or "429" in err_str:
+            ra = _parse_retry_after(e)
+            wait_msg = f" Try again in {max(1, int(round(ra)))} seconds." if ra else " Try again in a minute."
+            return {
+                "mode": "conversation",
+                "response": f"Groq rate limit reached.{wait_msg}",
+                "end_session": False,
+            }
         logger.warning("[tiered_classifier] Groq router call error (%s)", e)
         return {"escalate": True, "reason": f"groq_call_failed: {e}"}
 
@@ -2299,8 +2348,8 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
             })
             return _validate_groq_envelope(fast_env)
 
-    # Phase 2a: Local 8B (api/mech adapters) for desktop commands (when enabled and not Groq-only)
-    local_first_on = os.environ.get("AKIRA_LOCAL_FIRST", "true").strip().lower() not in ("0", "false", "no", "off")
+    # Phase 2a: Local 8B (disabled by default for Groq-only release; enable via AKIRA_LOCAL_FIRST=true)
+    local_first_on = os.environ.get("AKIRA_LOCAL_FIRST", "false").strip().lower() in ("1", "true", "yes", "on")
     local_fallback_reason: str | None = None
     if local_first_on and not _should_use_groq_directly(cleaned):
         local_env, local_reason = _call_local_8b_router(cleaned, delta_context=delta_context)
@@ -2334,7 +2383,7 @@ def escalate_to_free_brain(utterance: str, delta_context: str | None = None, rea
     if not groq_key:
         return {
             "mode": "conversation",
-            "response": "I couldn't process your request because GROQ_API_KEY is not configured.",
+            "response": "Add your free Groq key to use Akira.",
             "end_session": False,
         }
 

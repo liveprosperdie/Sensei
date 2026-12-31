@@ -17,7 +17,8 @@ def test_local_server_build_command_uses_ngl_20_and_loras():
     assert "--lora-init-without-apply" in cmd
 
 
-def test_local_server_lifecycle_loading_ready_stop():
+def test_local_server_lifecycle_loading_ready_stop(monkeypatch):
+    monkeypatch.setenv("AKIRA_LOCAL_FIRST", "true")
     fake_proc = MagicMock()
     fake_proc.pid = 42424
     fake_proc.poll.return_value = None
@@ -194,7 +195,7 @@ def test_rules_restart_delete_handoff_hinglish_close_and_offline_fallback(monkey
         mock_groq.assert_called_once()
 
 
-def test_rules_switch_click_and_early_stop_prompt_cache():
+def test_rules_switch_click_and_early_stop_prompt_cache(monkeypatch):
     import guard_rules
 
     # Rules skip both local 8B and Groq
@@ -217,6 +218,46 @@ def test_rules_switch_click_and_early_stop_prompt_cache():
     # Shutdown and restart keep their confirmations
     assert "shutdown_pc" in guard_rules.DANGEROUS_ACTIONS
     assert "restart_pc" in guard_rules.DANGEROUS_ACTIONS
+
+
+def test_groq_only_release_rules_and_disabled_local_llm(monkeypatch):
+    import routing_pipeline as rp
+
+    monkeypatch.delenv("AKIRA_LOCAL_FIRST", raising=False)
+
+    # 1. Local LLM never starts or runs by default
+    st = local_server.start_background()
+    assert st["state"] == "disabled"
+
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("local LLM must stay disabled")), \
+         patch.object(tc, "_call_groq_router", return_value={"mode": "conversation", "response": "I can't do that yet.", "end_session": False}) as mock_groq:
+        env = tc.classify_and_synthesize("do something completely unsupported")
+        assert env["mode"] == "conversation"
+        mock_groq.assert_called_once()
+
+    # 2. "open youtube/amazon" -> open_url; wifi on/off; end session; new tab in app
+    with patch.object(tc, "_call_groq_router", side_effect=AssertionError("rules must match")):
+        yt = tc.classify_and_synthesize("open youtube")
+        assert yt["action"] == "open_url" and "youtube.com" in yt["parameter"]
+        amz = tc.classify_and_synthesize("open amazon")
+        assert amz["action"] == "open_url" and "amazon.com" in amz["parameter"]
+        assert tc.classify_and_synthesize("turn wifi off")["action"] == "toggle_wifi"
+        assert tc.classify_and_synthesize("turn wifi off")["parameter"] == "off"
+        assert tc.classify_and_synthesize("wifi chalu karo")["parameter"] == "on"
+        bye = tc.classify_and_synthesize("end session")
+        assert bye["mode"] == "conversation" and bye["end_session"] is True
+        assert tc.classify_and_synthesize("new tab in chrome")["action"] == "new_tab"
+
+    # 3. Missing Groq key message & one-time cloud notice
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY_2", raising=False)
+    no_key = tc._call_groq_router("tell me a joke")
+    assert no_key["response"] == "Add your free Groq key to use Akira."
+    rp._cloud_notice_shown = False
+    first = rp.show_cloud_notice_once()
+    second = rp.show_cloud_notice_once()
+    assert first is not None and "Groq" in first and "limits" in first
+    assert second is None
 
 
 def test_drive_system_delete_refused_before_model_and_local_schema_and_retrain_candidates(tmp_path, monkeypatch):

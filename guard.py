@@ -300,6 +300,8 @@ def review(action: str, parameter=None, *, timeout: float = GUARD_TIMEOUT,
         import egress
         payload = None
         try:
+            if os.environ.get("AKIRA_LOCAL_FIRST", "false").strip().lower() not in ("1", "true", "yes", "on"):
+                raise ServantUnavailable("local guard disabled (AKIRA_LOCAL_FIRST=false)")
             payload, _info = servant_clients.call_json(
                 GUARD, system=GUARD_SYSTEM, user=user,
                 max_tokens=GUARD_MAX_TOKENS, timeout=timeout, label=label,

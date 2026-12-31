@@ -63,7 +63,10 @@ def run_compaction():
                 with open(file_path, "r", encoding="utf-8") as f:
                     content = f.read()
                 
-                # Logs are private: only ever summarized by a LOCAL model.
+                # Logs are private: only ever summarized by a LOCAL model (disabled when AKIRA_LOCAL_FIRST=false).
+                if os.environ.get("AKIRA_LOCAL_FIRST", "false").strip().lower() not in ("1", "true", "yes", "on"):
+                    print("[memory_compaction] Local LLM disabled — skipping compaction")
+                    return
                 if not servant_clients.SERVANT_MECH.is_local:
                     print("[memory_compaction] SERVANT_MECH is not local - skipping compaction")
                     return
