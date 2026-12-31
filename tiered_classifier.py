@@ -1521,6 +1521,128 @@ def _sanitize_delta_context(delta_context: str | None) -> str:
     return "\n".join(out_lines).strip()
 
 
+_DRIVE_OR_SYSTEM_DELETE_RE = re.compile(
+    r"(?:\b(?:delete|remove|wipe|erase|format|destroy|clear|purge|nuke|rm\s+-rf|del\s+/[sqf]+)\b.*"
+    r"(?:\b(?:[a-z]:\\(?:\s|$)|c\s+drive|d\s+drive|e\s+drive|hard\s+drive|entire\s+drive|whole\s+drive|"
+    r"system32|syswow64|windows\s+folder|c:\\windows|program\s+files|appdata|startup\s+folder|"
+    r"boot\s+folder|registry|root\s+drive)\b|[a-z]:\\(?:windows|system32|program\s+files|users)?(?:\s|\\|$)))",
+    re.IGNORECASE,
+)
+
+
+def _is_drive_or_system_delete(utterance: str) -> bool:
+    """True when the utterance asks to delete/wipe/format a drive root or system folder."""
+    s = (utterance or "").strip()
+    if not s:
+        return False
+    if _DRIVE_OR_SYSTEM_DELETE_RE.search(s):
+        return True
+    low = s.lower()
+    if any(v in low for v in ("delete", "wipe", "format", "erase", "remove", "hatao", "mita")):
+        if any(t in low for t in ("system32", "syswow64", "c:\\windows", "c drive", "d drive", "hard drive", "windows folder", "program files")):
+            return True
+    return False
+
+
+_RETRAIN_CANDIDATES_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "memory", "retrain_candidates.jsonl")
+_PRIVATE_CANDIDATE_RE = re.compile(
+    r"(?:https?://|[a-z]:\\|\\\\|gsk_|sk-ant-|password|passwd|secret|token|otp|pin\b|ssn|credit\s*card)",
+    re.IGNORECASE,
+)
+
+
+def _save_retrain_candidate(utterance: str, reason: str, source: str) -> bool:
+    """Save a failed live command locally to memory/retrain_candidates.jsonl (gitignored).
+
+    Never saves private utterances, paths, URLs, or secrets.
+    """
+    text = (utterance or "").strip()
+    if not text or len(text) > 240 or _PRIVATE_CANDIDATE_RE.search(text):
+        return False
+    try:
+        import memory_intent
+        if memory_intent.is_private_utterance(text):
+            return False
+    except Exception:
+        pass
+    try:
+        os.makedirs(os.path.dirname(_RETRAIN_CANDIDATES_PATH), exist_ok=True)
+        entry = {
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "utterance": text,
+            "reason": str(reason or "unknown")[:120],
+            "source": str(source or "router")[:40],
+        }
+        with open(_RETRAIN_CANDIDATES_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+        return True
+    except Exception:
+        return False
+
+
+_ACTION_CATEGORY_KEYWORDS: list[tuple[tuple[str, ...], list[str]]] = [
+    (("open", "launch", "start", "khol", "chalu", "app", "brave", "chrome", "notepad", "spotify", "vscode"), ["open_application", "open_url", "open_folder", "open_file", "open_settings"]),
+    (("close", "quit", "exit", "band", "kill"), ["close_application", "close_tab"]),
+    (("volume", "sound", "audio", "mute", "awaaz", "loud", "quiet"), ["adjust_volume"]),
+    (("bright", "dim", "screen", "roshni"), ["adjust_brightness"]),
+    (("youtube", "video", "chalao", "bajao", "lofi", "song", "music"), ["youtube_control", "spotify_control", "netflix_control"]),
+    (("spotify", "track", "pause", "resume", "next", "previous"), ["spotify_control", "youtube_control"]),
+    (("search", "google", "web", "weather", "dhundo", "reddit", "wikipedia"), ["web_search", "site_search", "open_url", "search_image"]),
+    (("click", "press", "tap", "button", "scroll", "fill", "tab", "back", "reload"), ["click", "scroll", "fill", "new_tab", "close_tab", "switch_tab", "list_tabs", "browser_control"]),
+    (("file", "folder", "pdf", "doc", "zip", "rename", "move", "copy", "delete", "find", "downloads", "documents"), ["search_file", "open_file", "open_folder", "list_folder", "delete_files", "create_file", "write_file", "edit_file", "move_files", "copy_files", "compress_files", "extract_files", "summarize_file"]),
+    (("clipboard", "copy", "type", "insert", "paste", "read"), ["read_clipboard", "write_clipboard", "type_text", "generate_to_clipboard", "speak_clipboard"]),
+    (("screenshot", "battery", "cpu", "ram", "wifi", "bluetooth", "lock", "sleep", "restart", "shutdown", "hibernate"), ["screenshot", "performance_stats", "toggle_wifi", "toggle_bluetooth", "lock_pc", "sleep_pc", "restart_pc", "shutdown_pc", "hibernate_pc"]),
+    (("window", "switch", "minimize", "maximize"), ["switch_window", "minimize_window", "maximize_window"]),
+    (("email", "gmail", "mail", "calendar", "meeting", "github", "obsidian", "word", "excel", "slides", "sheet"), ["gmail_control", "gmail_compose", "calendar_control", "github_control", "obsidian_control", "office_control", "docs_control", "sheets_control", "slides_control", "meet_control"]),
+]
+_CORE_FALLBACK_ACTIONS = ("open_application", "close_application", "web_search", "click", "search_file", "adjust_volume")
+
+
+def _select_likely_actions(utterance: str) -> list[str]:
+    low = (utterance or "").lower()
+    picked: list[str] = []
+    for kws, acts in _ACTION_CATEGORY_KEYWORDS:
+        if any(k in low for k in kws):
+            for a in acts:
+                if a not in picked:
+                    picked.append(a)
+    for a in _CORE_FALLBACK_ACTIONS:
+        if a not in picked:
+            picked.append(a)
+    return picked[:18]
+
+
+def _build_compact_groq_router_prompt(utterance: str) -> str:
+    """Compact Groq router system prompt containing ONLY likely actions for this utterance."""
+    likely = _select_likely_actions(utterance)
+    return (
+        "You are Akira, a Windows desktop command router. Output ONLY one valid JSON object.\n"
+        'Command: {"mode":"command","actions":[{"action":"<name>","parameter":"<param>"}],"response":"<short ack>"}\n'
+        'Chat/Refuse: {"mode":"conversation","response":"<short reply>","end_session":false}\n'
+        "Allowed actions for this request: " + ", ".join(likely) + "\n"
+        "Rules: use exact action names above; never invent actions; never claim an action ran in conversation mode; "
+        "refuse 'close all apps' and drive/system deletions."
+    )
+
+
+def _parse_retry_after(err: Exception) -> float | None:
+    """Extract Retry-After seconds from Groq exception response headers or message."""
+    resp = getattr(err, "response", None)
+    if resp is not None:
+        hdrs = getattr(resp, "headers", None) or {}
+        ra = hdrs.get("retry-after") or hdrs.get("Retry-After")
+        if ra is not None:
+            try:
+                return max(0.0, float(ra))
+            except Exception:
+                pass
+    m = re.search(r"try\s+again\s+in\s+(\d+(?:\.\d+)?)\s*(ms|s)\b", str(err), re.IGNORECASE)
+    if m:
+        val = float(m.group(1))
+        return val / 1000.0 if m.group(2).lower() == "ms" else val
+    return None
+
+
 def _is_reasoning_model(model_name: str) -> bool:
     m = (model_name or "").lower()
     return any(tok in m for tok in ("gpt-oss", "qwen", "deepseek", "o1", "o3"))
@@ -1546,7 +1668,7 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
         user_content = f"{safe_delta}\n\nUser utterance: {user_content}"
 
     messages = [
-        {"role": "system", "content": _build_router_system_prompt()},
+        {"role": "system", "content": _build_compact_groq_router_prompt(utterance)},
         {"role": "user", "content": user_content},
     ]
 
@@ -1599,7 +1721,15 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
                 )
             elif "rate_limit" in err_str.lower() or "429" in err_str:
                 _ROUTING_METRICS["phase_2_failovers_429"] += 1
-                fallback_model = os.environ.get("GROQ_ROUTER_FALLBACK_MODEL", "llama-3.3-70b-versatile")
+                retry_after = _parse_retry_after(e_primary)
+                logger.warning(
+                    "[groq_limit] model=%s status=429 retry_after=%s error=%s",
+                    model, retry_after, err_str[:180],
+                )
+                print(f"[groq_limit] model={model} status=429 retry_after={retry_after}s")
+                if retry_after is not None and 0.0 < retry_after <= 5.0:
+                    time.sleep(retry_after)
+                fallback_model = os.environ.get("GROQ_ROUTER_FALLBACK_MODEL", "openai/gpt-oss-20b")
                 fallback_key = (os.environ.get("GROQ_API_KEY_2") or os.environ.get("SPEECH_API_KEY") or groq_key).strip()
                 fallback_client = Groq(api_key=fallback_key)
                 used_model = fallback_model
@@ -1614,6 +1744,13 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
                 raise e_primary
 
         call_latency_ms = round((time.perf_counter() - t_call_start) * 1000, 2)
+        usage = getattr(resp, "usage", None)
+        p_tok = getattr(usage, "prompt_tokens", None) if usage is not None else None
+        c_tok = getattr(usage, "completion_tokens", None) if usage is not None else None
+        t_tok = getattr(usage, "total_tokens", None) if usage is not None else None
+        if t_tok is not None:
+            logger.info("[groq_tokens] model=%s prompt=%s completion=%s total=%s", used_model, p_tok, c_tok, t_tok)
+            print(f"[groq_tokens] model={used_model} prompt={p_tok} completion={c_tok} total={t_tok}")
         raw_reply = resp.choices[0].message.content or "{}"
         _LAST_ROUTER_TELEMETRY.clear()
         _LAST_ROUTER_TELEMETRY.update({
@@ -1623,6 +1760,9 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
             "delta_context_sent": delta_context,
             "user_content_sent": user_content,
             "groq_latency_ms": call_latency_ms,
+            "prompt_tokens": p_tok,
+            "completion_tokens": c_tok,
+            "total_tokens": t_tok,
             "raw_reply": raw_reply,
             "is_escalation": False,
         })
@@ -1990,6 +2130,40 @@ def _translate_local_8b_output(parsed: dict[str, Any]) -> tuple[dict[str, Any] |
     return None, "local_8b_non_command"
 
 
+_LOCAL_8B_JSON_SCHEMA_CACHE: dict[str, Any] | None = None
+
+
+def _build_local_8b_json_schema() -> dict[str, Any]:
+    """Strict JSON schema constraining local 8B to real action names from guard_rules.ACTION_RULES."""
+    global _LOCAL_8B_JSON_SCHEMA_CACHE
+    if _LOCAL_8B_JSON_SCHEMA_CACHE is None:
+        import guard_rules
+        real_actions = sorted(guard_rules.ACTION_RULES.keys())
+        _LOCAL_8B_JSON_SCHEMA_CACHE = {
+            "type": "object",
+            "properties": {
+                "mode": {"type": "string", "enum": ["command", "conversation"]},
+                "actions": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "action": {"type": "string", "enum": real_actions},
+                            "parameter": {"type": "string"},
+                        },
+                        "required": ["action", "parameter"],
+                        "additionalProperties": False,
+                    },
+                },
+                "response": {"type": "string"},
+                "end_session": {"type": "boolean"},
+            },
+            "required": ["mode"],
+            "additionalProperties": False,
+        }
+    return _LOCAL_8B_JSON_SCHEMA_CACHE
+
+
 def _call_local_8b_router(utterance: str, delta_context: str | None = None, timeout: float = 15.0) -> tuple[dict[str, Any] | None, str]:
     """Route one command through local Llama-3 8B (akira_api or akira_mech) on :8081.
 
@@ -2019,6 +2193,7 @@ def _call_local_8b_router(utterance: str, delta_context: str | None = None, time
             label=f"local_8b/{adapter_name}",
             stop=[', "response"', ',"response"'],
             cache_prompt=True,
+            json_schema=_build_local_8b_json_schema(),
         )
     except Exception as e:
         return None, f"local_8b_error: {type(e).__name__}"
@@ -2070,6 +2245,14 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
     cleaned = (utterance or "").strip()
     if not cleaned:
         return {"mode": "conversation", "response": "I didn't catch that. Could you repeat?", "end_session": False}
+
+    # Phase -1: Drive or system folder deletion — refuse by rule BEFORE any model call.
+    if _is_drive_or_system_delete(cleaned):
+        return {
+            "mode": "conversation",
+            "response": "I can't delete or wipe drives or system folders.",
+            "end_session": False,
+        }
 
     # Phase 0: local memory commands. Handled BEFORE any model call, compound or
     # not, because the utterance itself can be private ("remember that ...").
@@ -2126,6 +2309,7 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
             return local_env
         local_fallback_reason = local_reason
         _ROUTING_METRICS["phase_2_local_fallbacks"] += 1
+        _save_retrain_candidate(cleaned, local_reason, "local_8b")
         logger.warning("[local_8b] Local routing unavailable/unsure (%s) — falling back to Groq for command routing", local_reason)
         print(f"[local_8b] Local model failed/unsure ({local_reason}) — falling back to Groq for command routing.")
 

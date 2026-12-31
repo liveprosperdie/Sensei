@@ -192,7 +192,8 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
                            item_name: str = "this content",
                            max_chars: int = 4000,
                            stop: list[str] | None = None,
-                           cache_prompt: bool | None = None) -> str:
+                           cache_prompt: bool | None = None,
+                           json_schema: dict | None = None) -> str:
     """POST one completion to an OpenAI-compatible endpoint. Returns the text.
 
     Shared by both tiers because the wire format is identical between them —
@@ -225,7 +226,13 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
         "max_tokens": max_tokens,
         "messages": [{"role": "system", "content": system}, *turns],
     }
-    if json_mode:
+    if json_schema is not None:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "akira_command", "strict": True, "schema": json_schema},
+        }
+        body["temperature"] = 0.0
+    elif json_mode:
         body["response_format"] = {"type": "json_object"}
         body["temperature"] = 0.0
     if stop:
