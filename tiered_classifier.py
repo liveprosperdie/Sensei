@@ -1338,6 +1338,13 @@ def _try_fast_path_regex(utterance: str) -> dict[str, Any] | None:
     if cls_hi and cls_hi.group(1) not in ("sab", "saare", "all", "window", "tab", "pc", "computer", "laptop"):
         app_c = cls_hi.group(1)
         return {"mode": "command", "action": "close_application", "parameter": app_c, "actions": [{"action": "close_application", "parameter": app_c}], "response": f"Closing {app_c}.", "confirmation_required": False, "end_session": False}
+    # Switch to app ("switch to chrome", "chrome pe switch karo")
+    sw_en = re.match(r"^(?:switch|focus|go)\s+to\s+([a-zA-Z0-9_\-\s]{2,30})$", t)
+    if sw_en and not re.search(r"\b(tab|video|song|track|page)\b", sw_en.group(1)):
+        app_s = sw_en.group(1).strip()
+        return {"mode": "command", "action": "switch_window", "parameter": app_s, "actions": [{"action": "switch_window", "parameter": app_s}], "response": f"Switching to {app_s}.", "confirmation_required": False, "end_session": False}
+    if t == "click close":
+        return {"mode": "command", "action": "click", "parameter": "close", "actions": [{"action": "click", "parameter": "close"}], "response": "Clicking close.", "confirmation_required": False, "end_session": False}
     if t in ("minimize", "minimize window", "minimize this window"):
         return {"mode": "command", "action": "minimize_window", "parameter": "", "actions": [{"action": "minimize_window", "parameter": ""}], "response": "Minimizing window.", "confirmation_required": False, "end_session": False}
     if t in ("maximize", "maximize window", "maximize this window"):
@@ -2006,17 +2013,24 @@ def _call_local_8b_router(utterance: str, delta_context: str | None = None, time
             tier,
             system=_build_local_8b_router_prompt(),
             user=user_content,
-            max_tokens=220,
+            max_tokens=96,
             json_mode=True,
             timeout=timeout,
             label=f"local_8b/{adapter_name}",
+            stop=[', "response"', ',"response"'],
+            cache_prompt=True,
         )
     except Exception as e:
         return None, f"local_8b_error: {type(e).__name__}"
 
+    # If generation stopped cleanly right before `"response"`, close the JSON object.
+    raw_clean = (raw or "").strip()
+    if raw_clean.startswith("{") and not raw_clean.endswith("}"):
+        raw_clean = raw_clean.rstrip(", ") + "}"
+
     elapsed_ms = round((time.perf_counter() - t0) * 1000, 2)
     import llm_json
-    parsed, info = llm_json.parse(raw)
+    parsed, info = llm_json.parse(raw_clean)
     if not isinstance(parsed, dict) or info.get("truncated"):
         return None, "local_8b_unparseable_json"
 

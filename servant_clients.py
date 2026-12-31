@@ -190,7 +190,9 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
                            label: str = "",
                            egress_label: str | None = None,
                            item_name: str = "this content",
-                           max_chars: int = 4000) -> str:
+                           max_chars: int = 4000,
+                           stop: list[str] | None = None,
+                           cache_prompt: bool | None = None) -> str:
     """POST one completion to an OpenAI-compatible endpoint. Returns the text.
 
     Shared by both tiers because the wire format is identical between them —
@@ -226,6 +228,10 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
     if json_mode:
         body["response_format"] = {"type": "json_object"}
         body["temperature"] = 0.0
+    if stop:
+        body["stop"] = list(stop)
+    if tier.is_local:
+        body["cache_prompt"] = True if cache_prompt is None else bool(cache_prompt)
 
     # Explicit LoRA selection for the local multi-LoRA server:
     # set inactive adapters to scale=0.0 so they never stay stacked at 1.0.

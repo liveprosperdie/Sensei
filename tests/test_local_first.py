@@ -194,3 +194,28 @@ def test_rules_restart_delete_handoff_hinglish_close_and_offline_fallback(monkey
         mock_groq.assert_called_once()
 
 
+def test_rules_switch_click_and_early_stop_prompt_cache():
+    import guard_rules
+
+    # Rules skip both local 8B and Groq
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("rules must match")), \
+         patch.object(tc, "_call_groq_router", side_effect=AssertionError("rules must match")):
+        assert tc.classify_and_synthesize("switch to chrome")["action"] == "switch_window"
+        assert tc.classify_and_synthesize("click first video")["action"] == "youtube_control"
+        assert tc.classify_and_synthesize("click close")["action"] == "click"
+
+    # Early stop right before "response" is auto-closed and parsed cleanly
+    with patch.object(local_server, "is_ready", return_value=True), \
+         patch("servant_clients.call_openai_compatible", return_value='{"mode": "command", "actions": [{"action": "open_application", "parameter": "brave"}]') as mock_call:
+        env, reason = tc._call_local_8b_router("open brave")
+        assert reason == "ok"
+        assert env["action"] == "open_application"
+        kwargs = mock_call.call_args.kwargs
+        assert kwargs.get("cache_prompt") is True
+        assert ', "response"' in (kwargs.get("stop") or [])
+
+    # Shutdown and restart keep their confirmations
+    assert "shutdown_pc" in guard_rules.DANGEROUS_ACTIONS
+    assert "restart_pc" in guard_rules.DANGEROUS_ACTIONS
+
+
