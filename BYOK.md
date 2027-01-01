@@ -16,5 +16,5 @@ Add these to your `.env` file (never commit `.env`):
 | **OpenAI / Custom** | `openai` | `OPENAI_API_KEY` | `gpt-6-luna` (`OPENAI_MODEL`, optional `OPENAI_BASE_URL`) | Experimental, not tested with a live key |
 
 ## Privacy & Safety
-- Only your **spoken request** is sent to the cloud router. Files, screen text, clipboard, and local memory are never sent without your explicit permission.
-- Every provider passes through the **exact same validator, `guard_rules`, and confirmation prompts**. No model can approve or execute a risky action on its own.
+- Only your **spoken request** (plus, when relevant, **1–3 matching preferences or learned habits**) is sent to the cloud router. Files, screen text, clipboard, passwords, OTPs, PINs, and full memory are never sent without your explicit permission.
+- Every provider passes through the **exact same validator, `guard_rules`, and confirmation prompts**. No model and no learned habit can ever approve or skip a confirmation for a risky action.

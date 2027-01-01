@@ -1160,6 +1160,14 @@ def _try_memory_fast_path(utterance: str) -> dict[str, Any] | None:
       token strings): with a memory-intent word it is saved; otherwise it is not
       sent anywhere and the user is told so locally.
     """
+    low_m = (utterance or "").strip().lower().rstrip(".?!")
+    if low_m in ("stop learning", "stop learning habits", "pause learning"):
+        import secure_memory as sm
+        return {"mode": "conversation", "response": sm.SecureMemoryStore().set_learning(False), "end_session": False, "_private_reply": True}
+    if low_m in ("forget everything", "wipe my memory", "clear all memory"):
+        import secure_memory as sm
+        return {"mode": "conversation", "response": sm.SecureMemoryStore().forget_everything(), "end_session": False, "_private_reply": True}
+
     try:
         import feature_flags
         if not feature_flags.local_memory_enabled():

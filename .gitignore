@@ -76,3 +76,5 @@ memory/logs/
 memory/egress_log.jsonl
 memory/.stt_notice_shown
 memory/retrain_candidates.jsonl
+
+memory/
