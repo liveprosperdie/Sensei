@@ -285,6 +285,30 @@ class SecureMemoryStore:
             parts.append("Learned habits: " + "; ".join(learned[:10]))
         return " ".join(parts)
 
+    def open_readable_view(self) -> str:
+        """Decrypt memory in RAM and return a readable view, leaving NO plain-text file on disk."""
+        with self._lock:
+            prefs = list(self._data["preferences"])
+            habits = [h for h in self._data["habits"].values() if h.get("learned")]
+            learning_on = bool(self._data.get("learning_enabled", True))
+        lines = [
+            "=== Akira Encrypted Memory (in-RAM view; no plain-text file written) ===",
+            f"Habit learning: {'ON' if learning_on else 'OFF'}",
+            f"Preferences ({len(prefs)}):",
+        ]
+        if prefs:
+            for p in prefs:
+                lines.append(f"  - [{p.get('category', 'pref')}] {p.get('text', '')}")
+        else:
+            lines.append("  (none)")
+        lines.append(f"Learned habits ({len(habits)}):")
+        if habits:
+            for h in habits:
+                lines.append(f"  - {h.get('category')}: {h.get('value')} (seen {h.get('count')}x)")
+        else:
+            lines.append("  (none)")
+        return "\n".join(lines)
+
     def forget(self, query: str) -> tuple[int, str]:
         q = (query or "").strip().lower()
         if not q:

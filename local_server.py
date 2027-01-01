@@ -21,6 +21,7 @@ _ROOT = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_PORT = int(os.environ.get("AKIRA_LOCAL_PORT", "8081"))
 DEFAULT_NGL = int(os.environ.get("AKIRA_LOCAL_NGL", "20"))
 DEFAULT_CTX = int(os.environ.get("AKIRA_LOCAL_CTX", "2048"))
+IDLE_UNLOAD_SECONDS = 300.0  # Unload llama-server after 5 idle minutes
 
 _CREATE_NO_WINDOW = 0x08000000 if os.name == "nt" else 0
 
@@ -30,8 +31,58 @@ _owned: bool = False
 _state: str = "stopped"   # stopped | loading | ready | failed
 _last_error: str | None = None
 _started_at: float | None = None
+_last_used_at: float | None = None
+_idle_timer: threading.Timer | None = None
 _ready_event = threading.Event()
 _atexit_registered: bool = False
+
+
+def touch_activity(idle_seconds: float = IDLE_UNLOAD_SECONDS) -> None:
+    """Record click usage and reset the 5-minute idle unload timer."""
+    global _last_used_at, _idle_timer
+    with _lock:
+        _last_used_at = time.time()
+        if _idle_timer is not None:
+            _idle_timer.cancel()
+        if idle_seconds > 0:
+            _idle_timer = threading.Timer(idle_seconds, _idle_unload_check)
+            _idle_timer.daemon = True
+            _idle_timer.start()
+
+
+def _idle_unload_check() -> None:
+    with _lock:
+        last = _last_used_at or 0.0
+        idle_for = time.time() - last
+    if idle_for >= IDLE_UNLOAD_SECONDS - 1.0:
+        print(f"[local_8b] Idle for {idle_for:.0f}s — unloading llama-server.")
+        stop()
+
+
+def ensure_running_for_click(
+    *,
+    port: int = DEFAULT_PORT,
+    ngl: int = DEFAULT_NGL,
+    ctx: int = DEFAULT_CTX,
+    timeout: float = 90.0,
+) -> bool:
+    """Load llama-server on demand ONLY when a click needs it; auto-unloads after 5 idle minutes."""
+    if is_ready(port=port):
+        touch_activity()
+        return True
+    prev = os.environ.get("AKIRA_LOCAL_FIRST")
+    os.environ["AKIRA_LOCAL_FIRST"] = "true"
+    try:
+        start_background(port=port, ngl=ngl, ctx=ctx, ready_timeout=timeout)
+        ok = wait_until_ready(timeout=timeout)
+        if ok:
+            touch_activity()
+        return ok
+    finally:
+        if prev is None:
+            os.environ.pop("AKIRA_LOCAL_FIRST", None)
+        else:
+            os.environ["AKIRA_LOCAL_FIRST"] = prev
 
 
 def _base_url(port: int = DEFAULT_PORT) -> str:

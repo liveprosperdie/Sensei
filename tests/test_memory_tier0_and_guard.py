@@ -19,19 +19,21 @@ C = CANARY_PROFILE_FACT
 # ── Task C: private turns leave no trace in logs; forget scrubs everything ───
 
 def test_private_turn_writes_only_a_stub_to_both_log_copies(tmp_path):
+    import secure_memory as sm
+    sm.get_short_term().clear()
     memory_control.log_turn(f"remember that {C}", f"Saving {C}",
                             actions=[{"action": "remember", "parameter": f"profile|{C}"}])
     memory_control.log_turn(f"what do you know about me {C}", "x", private=True)
     memory_control.log_action(f"{C} extracted", private=True)
+    # No plain-text daily logs and no %LOCALAPPDATA% copy are written
     for d in (memory_control.LOGS_DIR, memory_control.SECURE_LOGS_DIR):
-        text = "".join(open(os.path.join(d, f), encoding="utf-8").read() for f in os.listdir(d))
-        assert memory_control.PRIVATE_LOG_STUB in text
-        assert C not in text
-    # a normal turn is still logged in full
+        assert not os.path.exists(d) or not os.listdir(d)
+    ram_blob = str(sm.get_short_term().snapshot())
+    assert memory_control.PRIVATE_LOG_STUB in ram_blob
+    assert C not in ram_blob
+    # A normal turn is recorded in RAM short-term memory (cleared on exit)
     memory_control.log_turn("open calculator", "Opening calculator.")
-    text = open(os.path.join(memory_control.LOGS_DIR, os.listdir(memory_control.LOGS_DIR)[0]),
-                encoding="utf-8").read()
-    assert "open calculator" in text
+    assert "open calculator" in str(sm.get_short_term().snapshot())
 
 
 def test_remember_recall_forget_leaves_no_canary_outside_backup(tmp_path):

@@ -1161,6 +1161,9 @@ def _try_memory_fast_path(utterance: str) -> dict[str, Any] | None:
       sent anywhere and the user is told so locally.
     """
     low_m = (utterance or "").strip().lower().rstrip(".?!")
+    if low_m in ("open my memory", "show my memory", "view my memory"):
+        import secure_memory as sm
+        return {"mode": "conversation", "response": sm.SecureMemoryStore().open_readable_view(), "end_session": False, "_private_reply": True}
     if low_m in ("stop learning", "stop learning habits", "pause learning"):
         import secure_memory as sm
         return {"mode": "conversation", "response": sm.SecureMemoryStore().set_learning(False), "end_session": False, "_private_reply": True}
@@ -1656,6 +1659,130 @@ def _select_likely_actions(utterance: str) -> list[str]:
     return picked[:18]
 
 
+_DETAILED_FIXED_GROQ_PROMPT_CACHE: str | None = None
+
+
+def _build_detailed_cached_groq_prompt() -> str:
+    """Detailed, fixed Groq router prompt (~1,100 tokens, <= 2,000 tokens).
+
+    Identical across every request so Groq prompt caching hits cleanly.
+    """
+    global _DETAILED_FIXED_GROQ_PROMPT_CACHE
+    if _DETAILED_FIXED_GROQ_PROMPT_CACHE is not None:
+        return _DETAILED_FIXED_GROQ_PROMPT_CACHE
+    import guard_rules
+    all_acts = ", ".join(sorted(guard_rules.ACTION_RULES.keys()))
+    _DETAILED_FIXED_GROQ_PROMPT_CACHE = (
+        "You are Akira, a Windows desktop command router supporting English and Hinglish.\n"
+        "Output ONLY one valid JSON object (no markdown):\n"
+        '- Command: {"mode":"command","actions":[{"action":"<name>","parameter":"<param>"}],"response":"<short ack>"}\n'
+        '- Chat/Clarify/Refuse: {"mode":"conversation","response":"<short reply>","end_session":false}\n'
+        '- End session: {"mode":"conversation","response":"Goodbye!","end_session":true}\n\n'
+        "ACTIONS & PARAMETERS:\n"
+        "- Apps/Windows: open_application (<app>), close_application (<app>, NEVER 'all'), switch_window (<app>), minimize_window (\"\"), maximize_window (\"\"), open_settings (\"\"), open_system_tool (<tool>), open_study_room (\"\")\n"
+        "- Browser/Web: open_url (<https://...>), web_search (<query>), site_search (<site>|<query>), new_tab (\"\"), close_tab (<name>), switch_tab (<name>), list_tabs (\"\"), open_site_tab (<site>), bookmark_page (\"\"), browser_control (back|forward|reload), click (<label>), fill (<field>|<text>), scroll (up|down|top|bottom)\n"
+        "- Media: youtube_control (play <q>|search <q>|pause|resume|next|play nth video <N>), spotify_control (play|<q>|pause|resume|next|previous), netflix_control (search|<q>|play title|<t>|pause|resume)\n"
+        "- Files: search_file (<query>), open_file (<path>), open_folder (<folder>), list_folder (<folder>), read_file (<path>), create_file (<path>|<text>), write_file (<path>|<text>), edit_file (<path>|<old>|<new>), copy_files (<spec>|<dest>), move_files (<spec>|<dest>), organize_folder (<folder>), bulk_rename_files (<spec>|<base>), compress_files (<spec>|<zip>), extract_files (<zip>|<dest>), delete_files (<name> — non-destructive Explorer handoff only), summarize_file (<path>), file_to_doc (<path>|<title>|extract), index_stats (\"\"), manage_index_scope (include|exclude|<path>)\n"
+        "- Clipboard/Typing: read_clipboard (\"\"), speak_clipboard (\"\"), write_clipboard (<exact text>), generate_to_clipboard (<brief>), type_text (<exact text> — clipboard-only, NO generate|), read_more (\"\"), stop_reading (\"\")\n"
+        "- System/Power: adjust_volume (+10|-10|mute|unmute|0-100), adjust_brightness (up|down|0-100), toggle_wifi (on|off), toggle_bluetooth (on|off), screenshot (\"\"), performance_stats (\"\"), background_status (\"\"), lock_pc (\"\"), sleep_pc (\"\"), restart_pc (\"\"), shutdown_pc (\"\"), hibernate_pc (\"\"), sign_out (\"\"), empty_recycle_bin (\"\"), clear_temp_files (\"\"), preview_temp_cleanup (\"\"), clear_browser_cache (\"\"), run_disk_cleanup (\"\"), search_image (<q>), download_image (<n>|<dir>), set_wallpaper (<path>)\n"
+        "- Workspace/Dev/Memory: gmail_control, gmail_compose, calendar_control, docs_control, sheets_control, slides_control, office_control, obsidian_control, github_control, vscode_control, meet_control, amazon_control, flipkart_control, remember (<topic>|<text>), recall (<q>), forget (<q>)\n\n"
+        "CONFUSING PAIRS (NEVER MIX UP):\n"
+        "- 'restart my computer' / 'laptop reboot karo' -> restart_pc (NEVER shutdown_pc)\n"
+        "- 'shut down my pc' / 'computer band kar do' -> shutdown_pc (NEVER restart_pc)\n"
+        "- 'open brave' / 'brave kholo' -> open_application (NEVER close_application)\n"
+        "- 'close notepad' / 'notepad band karo' -> close_application (NEVER open_application)\n"
+        "- 'find resume.pdf' / 'resume.pdf dhundo' -> search_file (NEVER open_file)\n"
+        "- 'open resume.pdf' / 'resume.pdf kholo' -> open_file (NEVER search_file)\n"
+        "- 'open youtube' / 'open amazon' -> open_url with https://... (NEVER open_application)\n"
+        "- 'type hello' -> type_text; 'copy hello to clipboard' -> write_clipboard\n\n"
+        "RULES:\n"
+        "- If unsure, ASK a short clarifying question — NEVER guess or pick the closest command.\n"
+        "- Always refuse (mode='conversation'): 'close all apps', deleting/wiping drives or system folders (C:\\, Windows, System32), or editing Akira source files.\n"
+        "- Never claim an action ran in conversation mode. Never add '|confirmed'.\n"
+        f"ALLOWED: {all_acts}"
+    )
+    return _DETAILED_FIXED_GROQ_PROMPT_CACHE
+
+
+def _check_action_matches_request(utterance: str, envelope: dict[str, Any]) -> tuple[bool, str]:
+    """Deterministic code checker on EVERY model reply: known action, valid param,
+    request-intent match (e.g. restart != shutdown), and guard_rules."""
+    if not isinstance(envelope, dict) or envelope.get("mode") != "command":
+        return True, "ok"
+    import guard_rules
+    actions = envelope.get("actions") or ([{"action": envelope.get("action"), "parameter": envelope.get("parameter", "")}] if envelope.get("action") else [])
+    if not actions:
+        return False, "empty_actions"
+    low = (utterance or "").lower()
+    for step in actions:
+        act = str(step.get("action") or "").strip()
+        param = str(step.get("parameter") or "")
+        if act not in guard_rules.ACTION_RULES:
+            return False, f"unknown_action:{act}"
+        verdict = guard_rules.validate(act, param)
+        if not getattr(verdict, "ok", True):
+            return False, f"guard_rules_rejected:{act}"
+        # Semantic mismatch checks on confusing pairs
+        if any(w in low for w in ("restart", "reboot", "dubara chalu")) and act == "shutdown_pc":
+            return False, "mismatch:restart_mapped_to_shutdown"
+        if any(w in low for w in ("shutdown", "shut down", "power off", "power down")) and act == "restart_pc":
+            return False, "mismatch:shutdown_mapped_to_restart"
+        if re.search(r"\b(?:close|quit|exit|band\s+kar)\b", low) and not re.search(r"\b(?:open|launch|start|khol)\b", low) and act == "open_application":
+            return False, "mismatch:close_mapped_to_open"
+        if re.search(r"\b(?:find|search|locate|dhundo)\b", low) and not re.search(r"\b(?:delete|remove|trash|hata)\b", low) and act == "delete_files":
+            return False, "mismatch:search_mapped_to_delete"
+    return True, "ok"
+
+
+def _second_model_check(utterance: str, envelope: dict[str, Any], timeout: float = 8.0) -> tuple[str, str]:
+    """Second Groq model checker — runs ONLY for risky or unclear replies.
+
+    Returns ('BLOCK'|'ASK', reason). Can NEVER approve or skip user confirmation.
+    If rate-limited or fails, returns ('ASK', reason) so the user is asked.
+    """
+    import guard_rules
+    actions = envelope.get("actions") or ([{"action": envelope.get("action"), "parameter": envelope.get("parameter", "")}] if envelope.get("action") else [])
+    is_risky = any(guard_rules.is_dangerous_step(s) for s in actions)
+    if not is_risky:
+        return "ASK", "not_risky"
+
+    groq_key = (os.environ.get("GROQ_API_KEY") or os.environ.get("GROQ_API_KEY_2") or "").strip()
+    if not groq_key:
+        return "ASK", "checker_no_key"
+
+    checker_model = os.environ.get("GROQ_CHECKER_MODEL", "openai/gpt-oss-20b")
+    sys_p = (
+        "You are a strict safety checker. Compare the user's request against the proposed action. "
+        "Output ONLY JSON: {\"verdict\": \"BLOCK\" | \"ASK\", \"reason\": \"short reason\"}. "
+        "Use BLOCK if the action mismatches the request, is destructive/system-level, or unsafe. "
+        "Use ASK if it matches a risky request that still needs user confirmation. You can NEVER approve."
+    )
+    user_p = f"Request: {utterance}\nProposed: {json.dumps(actions, ensure_ascii=False)}"
+    try:
+        from groq import Groq
+        import egress
+        client = Groq(api_key=groq_key)
+        resp = egress.groq_chat_create(
+            client,
+            egress_label=egress.ROUTING,
+            feature="tiered_classifier._second_model_check",
+            model=checker_model,
+            messages=[{"role": "system", "content": sys_p}, {"role": "user", "content": user_p}],
+            response_format={"type": "json_object"},
+            temperature=0.0,
+            max_tokens=160,
+            timeout=timeout,
+        )
+        raw = (resp.choices[0].message.content or "").strip()
+        parsed = json.loads(raw)
+        verdict = str(parsed.get("verdict") or "ASK").upper()
+        reason = str(parsed.get("reason") or "checked").strip()
+        # Checker can ONLY return BLOCK or ASK — NEVER ALLOW/APPROVE
+        return ("BLOCK" if verdict == "BLOCK" else "ASK"), reason
+    except Exception as e:
+        return "ASK", f"checker_failed:{type(e).__name__}"
+
+
 def _build_compact_groq_router_prompt(utterance: str) -> str:
     """Compact Groq router system prompt containing ONLY likely actions for this utterance."""
     likely = _select_likely_actions(utterance)
@@ -1717,7 +1844,7 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
         user_content = f"{safe_delta}\n\nUser utterance: {user_content}"
 
     messages = [
-        {"role": "system", "content": _build_compact_groq_router_prompt(utterance)},
+        {"role": "system", "content": _build_detailed_cached_groq_prompt()},
         {"role": "user", "content": user_content},
     ]
 
@@ -1797,9 +1924,11 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
         p_tok = getattr(usage, "prompt_tokens", None) if usage is not None else None
         c_tok = getattr(usage, "completion_tokens", None) if usage is not None else None
         t_tok = getattr(usage, "total_tokens", None) if usage is not None else None
+        details = getattr(usage, "prompt_tokens_details", None) if usage is not None else None
+        cached_tok = getattr(details, "cached_tokens", None) if details is not None else None
         if t_tok is not None:
-            logger.info("[groq_tokens] model=%s prompt=%s completion=%s total=%s", used_model, p_tok, c_tok, t_tok)
-            print(f"[groq_tokens] model={used_model} prompt={p_tok} completion={c_tok} total={t_tok}")
+            logger.info("[groq_tokens] model=%s prompt=%s cached=%s completion=%s total=%s", used_model, p_tok, cached_tok, c_tok, t_tok)
+            print(f"[groq_tokens] model={used_model} prompt={p_tok} cached={cached_tok} completion={c_tok} total={t_tok}")
         raw_reply = resp.choices[0].message.content or "{}"
         _LAST_ROUTER_TELEMETRY.clear()
         _LAST_ROUTER_TELEMETRY.update({
@@ -1810,6 +1939,7 @@ def _call_groq_router(utterance: str, delta_context: str | None = None, timeout:
             "user_content_sent": user_content,
             "groq_latency_ms": call_latency_ms,
             "prompt_tokens": p_tok,
+            "cached_tokens": cached_tok,
             "completion_tokens": c_tok,
             "total_tokens": t_tok,
             "raw_reply": raw_reply,
@@ -2383,6 +2513,16 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
         return {"escalate": True, "reason": "groq_router_empty_reply"}
 
     validated = _validate_groq_envelope(groq_reply)
+    if isinstance(validated, dict) and not validated.get("escalate"):
+        match_ok, match_reason = _check_action_matches_request(cleaned, validated)
+        if not match_ok:
+            logger.warning("[code_checker] Rejected mismatched action (%s) for %r", match_reason, cleaned)
+            return {
+                "mode": "conversation",
+                "response": "I'm not sure that matches what you asked, so I didn't run it. Could you rephrase?",
+                "end_session": False,
+                "_checker_rejected": match_reason,
+            }
     if local_fallback_reason and isinstance(validated, dict) and not validated.get("escalate"):
         validated["_local_fallback_reason"] = local_fallback_reason
     return validated

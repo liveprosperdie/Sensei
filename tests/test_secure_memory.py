@@ -140,3 +140,74 @@ def test_migrate_legacy_plaintext_memory_skips_secrets(tmp_path):
     assert "Favourite browser is Brave" in summary
     assert "Secret999" not in summary
     assert "123456" not in summary
+
+
+def test_no_plaintext_logs_no_localappdata_copy_and_open_my_memory_leaves_no_file(tmp_path, monkeypatch):
+    import memory_control
+
+    mem_dir = tmp_path / "memory"
+    local_app = tmp_path / "localappdata_vault"
+    monkeypatch.setattr(memory_control, "MEMORY_DIR", str(mem_dir))
+    monkeypatch.setattr(memory_control, "LOGS_DIR", str(mem_dir / "logs"))
+    monkeypatch.setattr(memory_control, "SECURE_VAULT_MEMORY_DIR", str(local_app))
+    monkeypatch.setattr(memory_control, "SECURE_LOGS_DIR", str(local_app / "logs"))
+
+    store = _new_store(tmp_path)
+    with patch("secure_memory.SecureMemoryStore", return_value=store):
+        memory_control.log_turn("open brave", "Opening Brave.")
+        res = memory_control.save_memory({"type": "preference", "content": "prefer dark theme"})
+        assert res["success"] is True
+
+    # No %LOCALAPPDATA% copy and no plaintext daily logs created
+    assert not local_app.exists()
+    assert not (mem_dir / "logs").exists()
+
+    # "open my memory" returns readable in-RAM view and writes NO plain-text file
+    before_files = set(tmp_path.rglob("*"))
+    view = store.open_readable_view()
+    after_files = set(tmp_path.rglob("*"))
+    assert "prefer dark theme" in view
+    assert before_files == after_files
+
+
+def test_file_map_skips_hidden_system_dep_dirs_and_updates_incrementally(tmp_path):
+    import file_map
+
+    user_dir = tmp_path / "Documents"
+    (user_dir / "work").mkdir(parents=True)
+    (user_dir / "node_modules").mkdir(parents=True)
+    (user_dir / ".git").mkdir(parents=True)
+    (user_dir / "work" / "notes.txt").write_text("hello", encoding="utf-8")
+    (user_dir / "node_modules" / "pkg.js").write_text("x", encoding="utf-8")
+    (user_dir / ".git" / "config").write_text("y", encoding="utf-8")
+
+    out = tmp_path / "memory" / "file_map.md"
+    file_map._last_snapshot.clear()
+    written1, cnt1 = file_map.update_file_map(roots=[user_dir], out_path=out)
+    assert written1 is True and cnt1 == 1
+    text = out.read_text(encoding="utf-8")
+    assert "notes.txt" in text
+    assert "pkg.js" not in text and ".git" not in text
+
+    # Second run with no changes does NOT rewrite
+    written2, cnt2 = file_map.update_file_map(roots=[user_dir], out_path=out)
+    assert written2 is False and cnt2 == 1
+
+
+def test_code_checker_and_second_model_checker_and_idle_unload():
+    import local_server
+
+    # Code checker catches restart->shutdown and close->open mismatches
+    ok, reason = tc._check_action_matches_request("restart my computer", {"mode": "command", "actions": [{"action": "shutdown_pc", "parameter": ""}]})
+    assert ok is False and "restart_mapped_to_shutdown" in reason
+
+    ok2, reason2 = tc._check_action_matches_request("close notepad", {"mode": "command", "actions": [{"action": "open_application", "parameter": "notepad"}]})
+    assert ok2 is False and "close_mapped_to_open" in reason2
+
+    # Second-model checker never approves (only BLOCK or ASK) and falls back to ASK on failure
+    with patch("groq.Groq", side_effect=RuntimeError("429 rate_limit")):
+        verdict, _ = tc._second_model_check("shut down my pc", {"mode": "command", "actions": [{"action": "shutdown_pc", "parameter": ""}]})
+    assert verdict == "ASK"
+
+    # Idle unload timer constant is 5 minutes (300s)
+    assert local_server.IDLE_UNLOAD_SECONDS == 300.0
