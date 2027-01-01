@@ -2362,7 +2362,13 @@ def classify_and_synthesize(utterance: str, delta_context: str | None = None) ->
         logger.warning("[local_8b] Local routing unavailable/unsure (%s) — falling back to Groq for command routing", local_reason)
         print(f"[local_8b] Local model failed/unsure ({local_reason}) — falling back to Groq for command routing.")
 
-    # Phase 2b: Groq Direct Router (long writing, summaries, chat, complex planning, or logged local fallback)
+    # Phase 2b: BYOK provider (if user explicitly set AKIRA_PROVIDER=claude|gemini|openai)
+    byok_provider = (os.environ.get("AKIRA_PROVIDER") or "groq").strip().lower()
+    if byok_provider != "groq":
+        import providers
+        return providers.route_with_provider(cleaned, provider_name=byok_provider)
+
+    # Phase 2b: Groq Direct Router (tested default)
     _ROUTING_METRICS["phase_2_groq_calls"] += 1
     groq_reply = _call_groq_router(cleaned, delta_context=delta_context)
     if not groq_reply:

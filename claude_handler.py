@@ -2370,13 +2370,30 @@ _YES_WORDS = re.compile(
     r"go for it|absolutely|definitely|please do)\b", re.IGNORECASE)
 
 
+_NEW_REQUEST_IN_CONFIRM_RE = re.compile(
+    r"\?|\b(?:can you|could you|please\s+(?:open|close|play|search|find|show|run|start|stop|tell|write|send)|"
+    r"open|close|play|search|find|show|tell|what|how|where|why|switch|volume|brightness)\b",
+    re.IGNORECASE,
+)
+
+
 def ask_confirmation(text: str, pending_description: str | None = None) -> bool:
-    """Yes/no check for confirmation prompts."""
-    if _NO_WORDS.search(text):
-        print(f"[ask_confirmation] fast-path NO: {text!r}")
+    """Yes/no check for confirmation prompts.
+
+    Never treats a new request or question (e.g. 'okay, can you open Chrome?')
+    as approval for a pending risky action.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
         return False
-    if _YES_WORDS.search(text):
-        print(f"[ask_confirmation] fast-path YES: {text!r}")
+    if _NO_WORDS.search(cleaned):
+        print(f"[ask_confirmation] fast-path NO: {cleaned!r}")
+        return False
+    if _NEW_REQUEST_IN_CONFIRM_RE.search(cleaned):
+        print(f"[ask_confirmation] fast-path NO (new request/question): {cleaned!r}")
+        return False
+    if _YES_WORDS.search(cleaned) and len(cleaned.split()) <= 5:
+        print(f"[ask_confirmation] fast-path YES: {cleaned!r}")
         return True
     context = (f"The user was asked to confirm this action: {pending_description}. "
                if pending_description else "The user was asked to confirm an action. ")
