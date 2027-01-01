@@ -263,6 +263,23 @@ def claude_fallback(text: str, session_id: str | None = None) -> dict:
                 "response": "Something went wrong. Try again.", "end_session": False}
 
 
+CLOUD_NOTICE_MESSAGE = (
+    "Note: Akira needs internet; voice and text go to Groq, "
+    "and the free key has per-minute and daily limits."
+)
+_cloud_notice_shown = False
+
+
+def show_cloud_notice_once() -> str | None:
+    """Print the one-time Groq cloud & rate-limit notice once per process."""
+    global _cloud_notice_shown
+    if _cloud_notice_shown:
+        return None
+    _cloud_notice_shown = True
+    print(CLOUD_NOTICE_MESSAGE)
+    return CLOUD_NOTICE_MESSAGE
+
+
 def route_utterance(
     text: str,
     *,

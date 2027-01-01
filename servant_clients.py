@@ -183,6 +183,12 @@ GUARD = Tier(
 DEFAULT_TIMEOUT = 90.0
 
 
+import contextlib
+import threading
+
+_LOCAL_LORA_LOCK = threading.Lock()
+
+
 def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
                            messages: list | None = None,
                            max_tokens: int, json_mode: bool = False,
@@ -190,7 +196,10 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
                            label: str = "",
                            egress_label: str | None = None,
                            item_name: str = "this content",
-                           max_chars: int = 4000) -> str:
+                           max_chars: int = 4000,
+                           stop: list[str] | None = None,
+                           cache_prompt: bool | None = None,
+                           json_schema: dict | None = None) -> str:
     """POST one completion to an OpenAI-compatible endpoint. Returns the text.
 
     Shared by both tiers because the wire format is identical between them —
@@ -223,14 +232,24 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
         "max_tokens": max_tokens,
         "messages": [{"role": "system", "content": system}, *turns],
     }
-    if json_mode:
+    if json_schema is not None:
+        body["response_format"] = {
+            "type": "json_schema",
+            "json_schema": {"name": "akira_command", "strict": True, "schema": json_schema},
+        }
+        body["temperature"] = 0.0
+    elif json_mode:
         body["response_format"] = {"type": "json_object"}
         body["temperature"] = 0.0
+    if stop:
+        body["stop"] = list(stop)
+    if tier.is_local:
+        body["cache_prompt"] = True if cache_prompt is None else bool(cache_prompt)
 
     # Explicit LoRA selection for the local multi-LoRA server:
-    # set inactive adapters to scale=0.0 so they never stay stacked at 1.0.
+    # set inactive adapters to scale=0.0 under _LOCAL_LORA_LOCK so a concurrent
+    # request can never switch the adapter out from under an in-flight call.
     if tier.is_local and tier.lora_index >= 0:
-        _select_local_lora(tier.base_url, tier.lora_index)
         body["lora"] = [{"id": tier.lora_index, "scale": 1.0}]
 
     url = f"{tier.base_url}/chat/completions"
@@ -249,14 +268,18 @@ def call_openai_compatible(tier: Tier, *, system: str, user: str | None = None,
         body["messages"] = [{"role": "system", "content": system}, *egress.truncate_messages(turns, decision.max_chars)]
 
     started = time.monotonic()
+    lock_ctx = _LOCAL_LORA_LOCK if (tier.is_local and tier.lora_index >= 0) else contextlib.nullcontext()
     try:
-        resp = requests.post(
-            url,
-            headers={"Authorization": f"Bearer {key}",
-                     "Content-Type": "application/json"},
-            json=body,
-            timeout=timeout,
-        )
+        with lock_ctx:
+            if tier.is_local and tier.lora_index >= 0:
+                _select_local_lora(tier.base_url, tier.lora_index)
+            resp = requests.post(
+                url,
+                headers={"Authorization": f"Bearer {key}",
+                         "Content-Type": "application/json"},
+                json=body,
+                timeout=timeout,
+            )
     except Exception as e:
         raise ServantUnavailable(f"{tier.name} transport failed: {e!r}") from e
 

@@ -7,7 +7,7 @@ import json
 MEMORY_DIR = os.path.join(os.path.dirname(__file__), "memory")
 LOGS_DIR = os.path.join(MEMORY_DIR, "logs")
 
-# Secure Vault on C: drive (excluded from LLM context)
+# Kept as path constant for legacy compatibility/tests; never written to by Akira.
 SECURE_VAULT_MEMORY_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser(r"~\AppData\Local"),
     "Akira", "secure_vault", "memory"
@@ -16,12 +16,6 @@ SECURE_LOGS_DIR = os.path.join(SECURE_VAULT_MEMORY_DIR, "logs")
 
 def _ensure_dirs():
     os.makedirs(MEMORY_DIR, exist_ok=True)
-    os.makedirs(LOGS_DIR, exist_ok=True)
-    try:
-        os.makedirs(SECURE_VAULT_MEMORY_DIR, exist_ok=True)
-        os.makedirs(SECURE_LOGS_DIR, exist_ok=True)
-    except Exception:
-        pass
 
 def _today_log_path() -> str:
     _ensure_dirs()
@@ -42,104 +36,50 @@ def _is_private_turn(actions: list | None) -> bool:
 
 def log_turn(user_text: str, assistant_response: str, actions: list | None = None,
              private: bool = False) -> None:
-    """Silently logs a full conversational turn to today's rolling log.
+    """Record current turn in RAM short-term memory only (redacted, cleared on exit).
 
-    A private turn (private=True, or any remember/recall/forget action) writes
-    only a fixed stub - to the local log AND the secure-vault copy - so note text
-    never lands in the daily logs."""
+    Writes NO plain-text daily logs and NO %LOCALAPPDATA% copy.
+    """
     if private or _is_private_turn(actions):
-        user_text, assistant_response, actions = PRIVATE_LOG_STUB, "", None
+        user_text, assistant_response = PRIVATE_LOG_STUB, ""
     if not (user_text or "").strip() and not (assistant_response or "").strip():
         return
     try:
-        path = _today_log_path()
-        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        lines = [f"\n### [{timestamp}] Conversational Turn"]
-        if user_text and user_text.strip():
-            lines.append(f"- **User**: {user_text.strip()}")
-        if assistant_response and assistant_response.strip():
-            lines.append(f"- **Akira**: {assistant_response.strip()}")
-        if actions:
-            action_desc = []
-            for a in actions:
-                if isinstance(a, dict):
-                    act = str(a.get("action") or "").strip()
-                    if act:
-                        action_desc.append(f"`{act}`")
-                else:
-                    act = str(a).split("|", 1)[0].strip()
-                    if act:
-                        action_desc.append(f"`{act}`")
-            if action_desc:
-                lines.append(f"- **Actions**: {', '.join(action_desc)}")
-        lines.append("")
-        content_to_append = "\n".join(lines) + "\n"
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(content_to_append)
-        try:
-            today_secure = os.path.join(SECURE_LOGS_DIR, os.path.basename(path))
-            with open(today_secure, "a", encoding="utf-8") as sf:
-                sf.write(content_to_append)
-        except Exception:
-            pass
+        import secure_memory as sm
+        sm.get_short_term().add(user_text or "", assistant_response or "")
     except Exception as e:
-        print(f"[memory_control] failed to log turn: {e}")
+        print(f"[memory_control] failed to record short-term turn: {e}")
+
 
 def log_action(text: str, private: bool = False) -> None:
-    """Silently logs an action to today's rolling log (stub only when private)."""
+    """Record action in RAM short-term memory only (no plain-text disk log)."""
     if private:
         text = PRIVATE_LOG_STUB
     try:
-        path = _today_log_path()
-        timestamp = datetime.datetime.now().strftime("%H:%M:%S")
-        action_line = f"- **{timestamp}**: {text}\n"
-        with open(path, "a", encoding="utf-8") as f:
-            f.write(action_line)
-        try:
-            today_secure = os.path.join(SECURE_LOGS_DIR, os.path.basename(path))
-            with open(today_secure, "a", encoding="utf-8") as sf:
-                sf.write(action_line)
-        except Exception:
-            pass
+        import secure_memory as sm
+        sm.get_short_term().add("", text or "")
     except Exception as e:
-        print(f"[memory_control] failed to log action: {e}")
+        print(f"[memory_control] failed to record short-term action: {e}")
+
 
 def save_memory(parameter) -> dict:
-    """Autonomously saves memory to either core profile (forever) or daily log (30 days)."""
-    import json
-    
+    """Saves stated memory encrypted inside memory/secure_memory.enc (no plain-text or %LOCALAPPDATA% copy)."""
     if not parameter:
         return {"success": False, "message": "Nothing to remember."}
-        
     try:
-        # Check if parameter is a JSON dict (e.g. {"type": "core", "content": "..."})
         if isinstance(parameter, str):
             try:
                 data = json.loads(parameter)
             except json.JSONDecodeError:
-                data = {"type": "log", "content": parameter}
+                data = {"type": "preference", "content": parameter}
         else:
             data = parameter
-            
-        mem_type = data.get("type", "log")
-        content = data.get("content", str(data))
-        
-        _ensure_dirs()
-        if mem_type == "core":
-            import memory_store
-            memory_store.remember(content, "profile")
-            try:
-                secure_core = os.path.join(SECURE_VAULT_MEMORY_DIR, "core_profile.md")
-                with open(secure_core, "a", encoding="utf-8") as sf:
-                    sf.write(f"\n- {content}\n")
-            except Exception:
-                pass
-            msg = "Saved to core memory."
-        else:
-            log_action(content)
-            msg = "Saved to daily memory."
-            
-        return {"success": True, "speak": False, "message": msg}
+
+        mem_type = str(data.get("type", "preference"))
+        content = str(data.get("content", str(data)))
+        import secure_memory as sm
+        ok, msg = sm.SecureMemoryStore().remember_preference(content, category=mem_type)
+        return {"success": ok, "speak": False, "message": msg}
     except Exception as e:
         return {"success": False, "message": f"Failed to save memory: {e}"}
 

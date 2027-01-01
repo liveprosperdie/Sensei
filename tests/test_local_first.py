@@ -17,7 +17,8 @@ def test_local_server_build_command_uses_ngl_20_and_loras():
     assert "--lora-init-without-apply" in cmd
 
 
-def test_local_server_lifecycle_loading_ready_stop():
+def test_local_server_lifecycle_loading_ready_stop(monkeypatch):
+    monkeypatch.setenv("AKIRA_LOCAL_FIRST", "true")
     fake_proc = MagicMock()
     fake_proc.pid = 42424
     fake_proc.poll.return_value = None
@@ -192,5 +193,111 @@ def test_rules_restart_delete_handoff_hinglish_close_and_offline_fallback(monkey
         env = tc.classify_and_synthesize("search python 3.13 on google")
         assert env["action"] == "web_search"
         mock_groq.assert_called_once()
+
+
+def test_rules_switch_click_and_early_stop_prompt_cache(monkeypatch):
+    import guard_rules
+
+    # Rules skip both local 8B and Groq
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("rules must match")), \
+         patch.object(tc, "_call_groq_router", side_effect=AssertionError("rules must match")):
+        assert tc.classify_and_synthesize("switch to chrome")["action"] == "switch_window"
+        assert tc.classify_and_synthesize("click first video")["action"] == "youtube_control"
+        assert tc.classify_and_synthesize("click close")["action"] == "click"
+
+    # Early stop right before "response" is auto-closed and parsed cleanly
+    with patch.object(local_server, "is_ready", return_value=True), \
+         patch("servant_clients.call_openai_compatible", return_value='{"mode": "command", "actions": [{"action": "open_application", "parameter": "brave"}]') as mock_call:
+        env, reason = tc._call_local_8b_router("open brave")
+        assert reason == "ok"
+        assert env["action"] == "open_application"
+        kwargs = mock_call.call_args.kwargs
+        assert kwargs.get("cache_prompt") is True
+        assert ', "response"' in (kwargs.get("stop") or [])
+
+    # Shutdown and restart keep their confirmations
+    assert "shutdown_pc" in guard_rules.DANGEROUS_ACTIONS
+    assert "restart_pc" in guard_rules.DANGEROUS_ACTIONS
+
+
+def test_groq_only_release_rules_and_disabled_local_llm(monkeypatch):
+    import routing_pipeline as rp
+
+    monkeypatch.delenv("AKIRA_LOCAL_FIRST", raising=False)
+
+    # 1. Local LLM never starts or runs by default
+    st = local_server.start_background()
+    assert st["state"] == "disabled"
+
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("local LLM must stay disabled")), \
+         patch.object(tc, "_call_groq_router", return_value={"mode": "conversation", "response": "I can't do that yet.", "end_session": False}) as mock_groq:
+        env = tc.classify_and_synthesize("do something completely unsupported")
+        assert env["mode"] == "conversation"
+        mock_groq.assert_called_once()
+
+    # 2. "open youtube/amazon" -> open_url; wifi on/off; end session; new tab in app
+    with patch.object(tc, "_call_groq_router", side_effect=AssertionError("rules must match")):
+        yt = tc.classify_and_synthesize("open youtube")
+        assert yt["action"] == "open_url" and "youtube.com" in yt["parameter"]
+        amz = tc.classify_and_synthesize("open amazon")
+        assert amz["action"] == "open_url" and "amazon.com" in amz["parameter"]
+        assert tc.classify_and_synthesize("turn wifi off")["action"] == "toggle_wifi"
+        assert tc.classify_and_synthesize("turn wifi off")["parameter"] == "off"
+        assert tc.classify_and_synthesize("wifi chalu karo")["parameter"] == "on"
+        bye = tc.classify_and_synthesize("end session")
+        assert bye["mode"] == "conversation" and bye["end_session"] is True
+        assert tc.classify_and_synthesize("new tab in chrome")["action"] == "new_tab"
+
+    # 3. Missing Groq key message & one-time cloud notice
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY_2", raising=False)
+    no_key = tc._call_groq_router("tell me a joke")
+    assert no_key["response"] == "Add your free Groq key to use Akira."
+    rp._cloud_notice_shown = False
+    first = rp.show_cloud_notice_once()
+    second = rp.show_cloud_notice_once()
+    assert first is not None and "Groq" in first and "limits" in first
+    assert second is None
+
+
+def test_drive_system_delete_refused_before_model_and_local_schema_and_retrain_candidates(tmp_path, monkeypatch):
+    import guard_rules
+
+    # 1. Drive/system folder deletion refused by rule BEFORE any model call
+    with patch.object(tc, "_call_local_8b_router", side_effect=AssertionError("must not call local 8B")), \
+         patch.object(tc, "_call_groq_router", side_effect=AssertionError("must not call Groq")):
+        for bad in (
+            "delete C:\\Windows\\System32",
+            "wipe my C drive",
+            "format my hard drive now",
+            "remove everything in Program Files",
+            "delete C:\\ and open brave",
+        ):
+            env = tc.classify_and_synthesize(bad)
+            assert env["mode"] == "conversation"
+            assert not env.get("actions")
+            assert "can't delete" in env["response"].lower()
+
+    # 2. Local 8B JSON schema constrains actions strictly to guard_rules.ACTION_RULES
+    schema = tc._build_local_8b_json_schema()
+    enum_actions = schema["properties"]["actions"]["items"]["properties"]["action"]["enum"]
+    assert set(enum_actions) == set(guard_rules.ACTION_RULES.keys())
+    assert "fake_action" not in enum_actions
+
+    # 3. Compact Groq prompt is much smaller than full prompt & parses retry-after
+    full_len = len(tc._build_router_system_prompt())
+    compact_len = len(tc._build_compact_groq_router_prompt("play lofi on youtube"))
+    assert compact_len < full_len * 0.4
+    assert tc._parse_retry_after(RuntimeError("Rate limit reached. Please try again in 2.5s.")) == 2.5
+
+    # 4. Failed live commands saved locally (gitignored memory/), private text skipped
+    cand_file = tmp_path / "retrain_candidates.jsonl"
+    monkeypatch.setattr(tc, "_RETRAIN_CANDIDATES_PATH", str(cand_file))
+    assert tc._save_retrain_candidate("open something weird", "local_8b_unsupported", "local_8b") is True
+    assert tc._save_retrain_candidate("my password is 12345", "local_8b_unsupported", "local_8b") is False
+    assert tc._save_retrain_candidate(r"open C:\Users\me\secret.pdf", "local_8b_unsupported", "local_8b") is False
+    lines = cand_file.read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1
+    assert "open something weird" in lines[0]
 
 
