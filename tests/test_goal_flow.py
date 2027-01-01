@@ -19,6 +19,8 @@ def test_memory_logs_omit_action_parameters_in_both_locations(tmp_path, monkeypa
     monkeypatch.setattr(memory_control, "SECURE_VAULT_MEMORY_DIR", str(sec_dir))
     monkeypatch.setattr(memory_control, "SECURE_LOGS_DIR", str(sec_logs))
 
+    import secure_memory as sm
+    sm.get_short_term().clear()
     secret_param = "super_secret_file_path_12345.docx"
     memory_control.log_turn(
         user_text="open my file",
@@ -29,13 +31,10 @@ def test_memory_logs_omit_action_parameters_in_both_locations(tmp_path, monkeypa
         ],
     )
 
+    # No plain-text daily logs and no %LOCALAPPDATA% copy are written; secret_param never stored
     for folder in (logs_dir, sec_logs):
-        files = list(folder.glob("*.md"))
-        assert len(files) == 1
-        text = files[0].read_text(encoding="utf-8")
-        assert "`open_file`" in text
-        assert "`write_clipboard`" in text
-        assert secret_param not in text
+        assert not folder.exists() or not list(folder.glob("*.md"))
+    assert secret_param not in str(sm.get_short_term().snapshot())
 
 
 def test_fit_local_8b_context_trims_oldest_turns_and_keeps_current_utterance():
